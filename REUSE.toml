@@ -1,0 +1,25 @@
+version = 1
+# REUSE 3.x：给非源码文件统一声明许可，配合每个 .rs 头部的 SPDX 行，
+# 让 `reuse lint` / 各类许可证扫描器都能得到干净结果。
+[[annotations]]
+path = [
+  "README.md",
+  "GUIDE.md",
+  "GUIDE.en.md",
+  "THIRD-PARTY.md",
+  "Cargo.toml",
+  "Cargo.lock",
+  "screenshots/**",
+]
+SPDX-FileCopyrightText = "2026 The Gesso Authors"
+SPDX-License-Identifier = "MIT OR Apache-2.0"
+
+[[annotations]]
+path = ["LICENSE-MIT"]
+SPDX-FileCopyrightText = "2026 The Gesso Authors"
+SPDX-License-Identifier = "MIT"
+
+[[annotations]]
+path = ["LICENSE-APACHE"]
+SPDX-FileCopyrightText = "2026 The Gesso Authors"
+SPDX-License-Identifier = "Apache-2.0"

@@ -1,0 +1,57 @@
+[package]
+name = "gesso"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.70"
+description = "Gesso — a tiny, dependency-free, retained-mode Rust UI toolkit that renders pixel-perfect interfaces to PNG"
+license = "MIT OR Apache-2.0"
+keywords = ["ui", "gui", "renderer", "design-system", "no-deps"]
+categories = ["gui"]
+readme = "README.md"
+# 发布到 crates.io 的包容纳源码 / 文档 / 许可，截图只在仓库与 zip 里
+# （2× 截图一共 30+ MB，超过 crates.io 的 10 MB 上限）
+exclude = ["screenshots/**", "target/**", ".github/**"]
+
+[lib]
+name = "gesso"
+path = "src/lib.rs"
+
+[[example]]
+name = "smoke"
+path = "examples/smoke.rs"
+
+[[example]]
+name = "gallery"
+path = "examples/gallery.rs"
+
+[[example]]
+name = "dashboard"
+path = "examples/dashboard.rs"
+
+[[example]]
+name = "hero"
+path = "examples/hero.rs"
+
+[[example]]
+name = "bench"
+path = "examples/bench.rs"
+
+[[example]]
+name = "snippets"
+path = "examples/snippets.rs"
+
+[[example]]
+name = "guide"
+path = "examples/guide.rs"
+
+[[example]]
+name = "window"
+path = "examples/window.rs"
+
+[profile.release]
+opt-level = 3
+codegen-units = 1
+
+[[example]]
+name = "tree_ai"
+path = "examples/tree_ai.rs"
