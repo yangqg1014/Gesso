@@ -1,6 +1,6 @@
 [package]
 name = "gesso"
-version = "0.1.2"
+version = "0.1.4"
 edition = "2021"
 rust-version = "1.70"
 description = "Gesso — a tiny, dependency-free, retained-mode Rust UI toolkit that renders pixel-perfect interfaces to PNG"
