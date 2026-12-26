@@ -1079,10 +1079,18 @@ if let Some(mut backend) = gesso::platform::open(1180, 780, "标题") {
 
 | 后端 | 实现方式 | 依赖 | 状态 |
 | --- | --- | --- | --- |
-| `x11` | `dlopen("libX11.so.6")` → `XCreateSimpleWindow` + `XPutImage` | 运行时有 libX11 即可，编译期不链接 | Linux 实测通过 |
-| `win32` | `dlopen("user32.dll")` → 预置类 `STATIC` + `StretchDIBits` | 系统自带 | 代码完整、编译通过，未在 Windows 实测 |
+| `x11` | `dlopen("libX11.so.6")` → `XCreateSimpleWindow` + `XPutImage` | 运行时有 libX11 即可，编译期不链接 | Linux 实测：开窗 / 悬浮 / 点击 / 滚轮 |
+| `win32` | `LoadLibraryA("user32.dll" / "gdi32.dll")` + `GetProcAddress` → 预置类 `STATIC` + `StretchDIBits` | 系统自带（`kernel32` 由 `std` 链接） | Windows 实测：开窗 / 悬浮 / 点击 / 滚轮 / 改尺寸重排 / 关窗退出码 0 |
 
-两者都是**运行时 `dlopen`**：不写 `build.rs`、不加 `#[link]`，找不到库返回 `None`，调用方可以退回离屏出图。像素格式转换（RGBA → BGRA）后端已处理。
+两个模块都按 `#[cfg]` 分平台编译（`#[cfg(target_os = "linux")]` / `#[cfg(target_os = "windows")]`），**不要**同时编进来：X11 的 `c_ulong` 在 Windows（LLP64）上是 32 位，与 Linux（LP64）的 64 位 `Atom` 不等价，混编必炸。
+
+Win32 侧不 `dlopen`：`user32` / `gdi32` 用 `LoadLibraryA` 拿模块句柄，再 `GetProcAddress` 取函数指针，仍然是运行时解析、不写 `#[link]`。找不到库返回 `None`，调用方可以退回离屏出图。像素格式转换（RGBA → BGRA）后端已处理。
+
+**Win32 的两个坑**（都是"没有自己的 `WndProc`"带来的）：
+
+- `WM_SIZE` 收不到。它是 `SetWindowPos` **同步 SendMessage** 给窗口过程的，不进消息队列；用系统预置 `STATIC` 类就没有自己的过程去接。所以 `pump()` 每轮自己量一次 `GetClientRect`，变了才补 `Event::Resize`。
+- 开窗时也要立刻量一次。`CreateWindowExW` 期间的 `WM_SIZE` 同样是同步的，客户区又总比外框小（本例 1180×780 外框 → 1164×741 客户区），不补这一步首帧右下会被裁掉。
+- 反过来，`platform::run` 在首帧前会把 `app` 的尺寸对齐到 `backend.size()`，宿主换自定义后端也自动受益。
 
 **标题编码**：X11 除了老的 `XStoreName`（Latin-1），还会设 `_NET_WM_NAME` + `UTF8_STRING`，所以 `"Gesso · 任务队列"` 这种中文/项目符号标题不会显示成 `Gesso Â· â...`。
 

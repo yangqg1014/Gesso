@@ -1,25 +1,42 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 // SPDX-FileCopyrightText: 2026 The Gesso Authors
-//! Win32 后端：`dlopen("user32.dll")` + 预置类 `STATIC` + `StretchDIBits`。
+//! Win32 后端：`LoadLibraryA("user32.dll")` + 预置类 `STATIC` + `StretchDIBits`。
 //!
 //! 用系统预置的窗口类，省掉 `WNDCLASSW` 注册；每帧把画布直接 `StretchDIBits`
 //! 到窗口 DC，再 `ValidateRect` 清掉脏区，不需要自己写 `WndProc`。
+//! 导出符号仍然在运行时用 `GetProcAddress` 取，不静态链接 `user32` / `gdi32`
+//! （`LoadLibraryA` / `GetProcAddress` 本身来自 `kernel32`，由 `std` 保证可用）。
 
 #![allow(non_snake_case)]
 
 use std::ffi::c_void;
-use std::os::raw::{c_char, c_int};
 
 use super::Backend;
 use crate::app::Event;
 use crate::canvas::Canvas;
 
-extern "C" {
-    fn dlopen(filename: *const c_char, flag: c_int) -> *mut c_void;
-    fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
+extern "system" {
+    fn LoadLibraryA(name: *const u8) -> *mut c_void;
+    fn GetProcAddress(module: *mut c_void, name: *const u8) -> *mut c_void;
 }
 
-const RTLD_NOW: c_int = 2;
+/// 把 `&str` 变成 NUL 结尾的窄字符串，喂给 `LoadLibraryA` / `GetProcAddress`
+fn cstr(s: &str) -> Vec<u8> {
+    let mut v = Vec::with_capacity(s.len() + 1);
+    v.extend_from_slice(s.as_bytes());
+    v.push(0);
+    v
+}
+
+fn load_lib(name: &str) -> *mut c_void {
+    let n = cstr(name);
+    unsafe { LoadLibraryA(n.as_ptr()) }
+}
+
+fn lib_sym(module: *mut c_void, name: &str) -> *mut c_void {
+    let n = cstr(name);
+    unsafe { GetProcAddress(module, n.as_ptr()) }
+}
 
 type Hwnd = *mut c_void;
 type Hdc = *mut c_void;
@@ -27,8 +44,7 @@ type HInstance = *mut c_void;
 
 macro_rules! sym {
     ($lib:expr, $name:literal, $ty:ty) => {{
-        let cname = concat!($name, "\0");
-        let p = dlsym($lib, cname.as_ptr() as *const c_char);
+        let p = lib_sym($lib, $name);
         if p.is_null() {
             return None;
         }
@@ -104,9 +120,9 @@ fn wide(s: &str) -> Vec<u16> {
 impl Win32 {
     pub fn open(width: u32, height: u32, title: &str) -> Option<Win32> {
         unsafe {
-            let user = dlopen("user32.dll\0".as_ptr() as *const c_char, RTLD_NOW);
-            let gdi = dlopen("gdi32.dll\0".as_ptr() as *const c_char, RTLD_NOW);
-            let kern = dlopen("kernel32.dll\0".as_ptr() as *const c_char, RTLD_NOW);
+            let user = load_lib("user32.dll");
+            let gdi = load_lib("gdi32.dll");
+            let kern = load_lib("kernel32.dll");
             if user.is_null() || gdi.is_null() {
                 return None;
             }
@@ -163,7 +179,7 @@ impl Win32 {
             (u.ShowWindow)(hwnd, 5);
             (u.UpdateWindow)(hwnd);
 
-            Some(Win32 {
+            let mut me = Win32 {
                 u,
                 g,
                 k,
@@ -172,7 +188,12 @@ impl Win32 {
                 h: height,
                 bmi: vec![0u8; 64],
                 bgra: vec![0u8; (width as usize) * (height as usize) * 4],
-            })
+            };
+            // CreateWindowExW 期间的 WM_SIZE 是**同步**投递给 WndProc 的，
+            // 进不了消息队列，所以这里必须自己量一次客户区，否则首帧会按
+            // 创建尺寸画、被边框裁掉一截（Windows 的客户区总是比外框小）。
+            me.refresh_size();
+            Some(me)
         }
     }
 
@@ -217,6 +238,14 @@ impl Backend for Win32 {
 
     fn pump(&mut self) -> Vec<Event> {
         let mut out = Vec::new();
+        // `WM_SIZE` 是 `SetWindowPos` **同步 SendMessage** 给窗口过程的，不是投递到
+        // 消息队列：本后端没有自己的 `WndProc`（用系统预置的 `STATIC` 类），
+        // 队列里永远等不到它。所以每轮自己量一次客户区，尺寸变了就补一个 Resize。
+        let (ow, oh) = (self.w, self.h);
+        self.refresh_size();
+        if self.w != ow || self.h != oh {
+            out.push(Event::Resize(self.w as f32, self.h as f32));
+        }
         unsafe {
             let mut msg = [0u8; 96];
             // PM_REMOVE = 1

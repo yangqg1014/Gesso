@@ -7,8 +7,14 @@ on:
 
 jobs:
   build:
-    name: build / test / package
-    runs-on: ubuntu-latest
+    name: build / test (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        # 两个平台都要跑：X11 与 Win32 后端是按 `#[cfg]` 分的，
+        # 只测 Linux 会让 Windows 侧在无人察觉的情况下烂掉。
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
 
@@ -33,6 +39,7 @@ jobs:
       # --allow-dirty：升级版本号后 Cargo.lock 里的 version 会被 cargo 自动重写，
       # 这不算源码改动；不加这个 flag，每次发版 CI 都会在这里红一次。
       - name: Verify the crate can be packaged for crates.io
+        if: matrix.os == 'ubuntu-latest'
         run: cargo package --allow-dirty
 
   licenses:
@@ -44,4 +51,3 @@ jobs:
         uses: EmbarkStudios/cargo-deny-action@v1
         with:
           command: check licenses
-

@@ -90,6 +90,8 @@ fn main() {
     }
 
     // 单图元微基准（2x，200×200 区域，20 次）
+    // 临时文件别写死 `/tmp`：Windows 上没有这个目录，用系统临时目录。
+    let tmp_png = std::env::temp_dir().join("gesso-bench.png");
     let mut c = Canvas::new(w, h, 2.0);
     let rect = Rect::new(100.0, 100.0, 200.0, 200.0);
     let ang = Paint::linear(135.0, vec![stop(0.0, theme.accent), stop(1.0, theme.accent_2)]);
@@ -99,7 +101,7 @@ fn main() {
     bench("blur_region 200x200 sigma=12", 20, || { c.push_clip(rect, Radius::all(16.0)); c.blur_region(rect, 12.0); c.pop_clip(); });
     // PNG 编码 & 冷启动字体
     let t = Instant::now(); Fonts::load_system(); println!("Fonts::load_system (cold)       {:>8.2} ms", t.elapsed().as_secs_f64()*1e3);
-    let t = Instant::now(); c.save_png("/tmp/bench.png").unwrap(); println!("save_png {}x{} @2x          {:>8.2} ms", w as i32, h as i32, t.elapsed().as_secs_f64()*1e3);
+    let t = Instant::now(); c.save_png(&tmp_png).unwrap(); println!("save_png {}x{} @2x          {:>8.2} ms", w as i32, h as i32, t.elapsed().as_secs_f64()*1e3);
     {
         let cold = Fonts::load_system();
         let mut cc = Canvas::new(400.0, 300.0, 2.0);
@@ -113,8 +115,8 @@ fn main() {
     }
     bench("text 60 glyphs 14px", 20, || fonts.draw(&mut c, "The quick brown fox jumps over the lazy dog 0123456789", rect, &TextStyle::new(14.0, Weight::Regular, theme.text)));
     // 位图：解码 + 贴图
-    if let Ok(bytes) = std::fs::read("/tmp/bench.png") {
-        println!("   （下面用 /tmp/bench.png 当样本，{} KB）", bytes.len() / 1024);
+    if let Ok(bytes) = std::fs::read(&tmp_png) {
+        println!("   （下面用 {} 当样本，{} KB）", tmp_png.display(), bytes.len() / 1024);
         bench("Image::from_png", 3, || { let _ = Image::from_png(&bytes).unwrap(); });
         let img = Image::from_png(&bytes).unwrap();
         let dst = Rect::new(0.0, 0.0, 590.0, 390.0);

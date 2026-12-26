@@ -18,7 +18,7 @@ This file records everything third-party that Gesso touches. **No third-party so
 | 组件 | 用途 | 许可 | 说明 |
 | --- | --- | --- | --- |
 | `libX11.so.6` | Linux 窗口与键盘（`src/platform/x11.rs`） | MIT / X11 许可 | 通过 `dlopen` 在运行时按需加载，编译期不链接、不分发 |
-| `user32.dll` / `gdi32.dll` | Windows 窗口与按键（`src/platform/win32.rs`） | 随 Windows 操作系统授权 | 同样运行时 `dlopen`，仅通过公开 Win32 API 调用 |
+| `user32.dll` / `gdi32.dll` | Windows 窗口与按键（`src/platform/win32.rs`） | 随 Windows 操作系统授权 | 用 `LoadLibraryA` 打开、`GetProcAddress` 取符号（`kernel32` 由 `std` 链接），仅调用公开 Win32 API |
 | `curl`（可选） | `src/ai.rs` 的 `OpenAiCompat` 用它发 HTTPS 请求 | curl 许可（MIT 类） | 子进程调用，不分发；只有在启用 AI 客户端时才需要 |
 
 这些组件都由**最终用户的系统**提供，Gesso 只是调用它们，不构成再分发，因此不产生随附许可文本的义务。
@@ -35,10 +35,11 @@ This file records everything third-party that Gesso touches. **No third-party so
 | Liberation Sans | SIL OFL 1.1 | 可 |
 | Droid Sans Fallback | Apache 2.0 | 可（随附许可 + 保留声明） |
 | Noto Sans CJK | SIL OFL 1.1 | 可 |
+| **Segoe UI / Arial / 微软雅黑 / 黑体 / 宋体 / 等线**（Windows 候选，`C:\Windows\Fonts\`） | **Microsoft 专有** | **不可**：只能运行时读本机文件，绝不能打进安装包 |
 | **WenQuanYi Zen Hei**（`wqy-zenhei.ttc`） | **GPL-2.0 + 字体嵌入例外** | 谨慎：分发须随附许可与源；例外条款保证"用字体排出来的东西"不染 GPL |
 | **AR PL UMing**（`uming.ttc`） | **Arphic Public License**（copyleft；2010 修订版限非商业） | 谨慎：FSF 认为其与 GPL 不兼容，商业发行前须自行确认 |
 
-候选顺序是**故意排的**：Apache / OFL 的放前面，GPL / Arphic 的放后面，使默认行为尽量落在宽松许可上。
+候选顺序是**故意排的**：微软字体只在 Windows 上能被读到（读不到就跳过），跨平台优先落 Apache / OFL，GPL / Arphic 的排后面，使默认行为尽量落在宽松许可上。
 
 - **把界面渲染成 PNG（`save_png`）不构成字体再分发**：OFL 与 Bitstream Vera 许可都对"用字体排出来的文档/图像"没有额外限制，`screenshots/` 里的图可以自由分发。
 - **如果你要把字体文件和 App 一起打包分发**（例如把 Lato 复制进自己的发行版），那就必须随附该字体的许可文本并遵守其条款（OFL 还要求改名后才能修改字形）。这一步是**使用方**的义务，不是 Gesso 的。

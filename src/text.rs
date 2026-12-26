@@ -515,38 +515,115 @@ pub struct Fonts {
 //   Lato              SIL OFL 1.1
 //   DejaVu Sans       Bitstream Vera（类 MIT）
 //   Liberation Sans   SIL OFL 1.1
+//   Segoe UI          Microsoft 专有（仅运行时读本机文件，不随包分发）
+//   Arial             Microsoft 专有（同上）
+// 同一张表同时列 Linux 与 Windows 路径：`Face::load` 读不到就当没这个候选，代价是
+// 一次 `open()` 失败，换来 `load_system()` 不用按平台分叉。
 const LATIN_CANDIDATES: [&[&str]; 4] = [
     &[
+        "C:\\Windows\\Fonts\\segoeui.ttf",
         "/usr/share/fonts/truetype/lato/Lato-Regular.ttf",
         "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
         "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+        "C:\\Windows\\Fonts\\arial.ttf",
     ],
     &[
+        "C:\\Windows\\Fonts\\seguisb.ttf",
         "/usr/share/fonts/truetype/lato/Lato-Medium.ttf",
         "/usr/share/fonts/truetype/lato/Lato-Regular.ttf",
         "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+        "C:\\Windows\\Fonts\\segoeui.ttf",
+        "C:\\Windows\\Fonts\\arial.ttf",
     ],
     &[
+        "C:\\Windows\\Fonts\\seguisb.ttf",
         "/usr/share/fonts/truetype/lato/Lato-Semibold.ttf",
         "/usr/share/fonts/truetype/lato/Lato-Bold.ttf",
         "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+        "C:\\Windows\\Fonts\\segoeuib.ttf",
+        "C:\\Windows\\Fonts\\arialbd.ttf",
     ],
     &[
+        "C:\\Windows\\Fonts\\segoeuib.ttf",
         "/usr/share/fonts/truetype/lato/Lato-Bold.ttf",
         "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
         "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
+        "C:\\Windows\\Fonts\\arialbd.ttf",
     ],
 ];
 
-// 中文候选：**顺序是有讲究的**——宽松许可的排前面，copyleft 的排后面。
+// 中文候选：**顺序是有讲究的**——宽松许可的排前面，copyleft / 专有字体排后面。
 // 运行时读系统字体不构成再分发，但如果你的发行包要自带字体，
-// 请只挑前两个（Apache-2.0 / OFL），别把 GPL / Arphic 字体塞进你的安装包。
-const CJK_CANDIDATES: [&str; 4] = [
+// 请只挑 Droid（Apache-2.0）或 Noto（OFL），别把 GPL / Arphic / 微软字体塞进安装包。
+const CJK_CANDIDATES: [&str; 10] = [
+    "C:\\Windows\\Fonts\\msyh.ttc",                             // 微软雅黑（Microsoft 专有，仅运行时读本机）
+    "C:\\Windows\\Fonts\\msyh.ttf",
     "/usr/share/fonts/truetype/droid/DroidSansFallbackFull.ttf", // Apache-2.0
     "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",   // SIL OFL 1.1
+    "C:\\Windows\\Fonts\\simhei.ttf",                           // 黑体（Microsoft 专有）
     "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",             // GPL-2.0 + 字体嵌入例外
+    "C:\\Windows\\Fonts\\simsun.ttc",                           // 宋体（Microsoft 专有）
     "/usr/share/fonts/truetype/arphic/uming.ttc",               // Arphic Public License（copyleft，商用前须自行确认）
+    "C:\\Windows\\Fonts\\Deng.ttf",                             // 等线（Microsoft 专有）
+    "C:\\Windows\\Fonts\\msyhbd.ttc",
 ];
+
+/// 候选表全落空时的兜底：扫系统字体目录，挑第一份能解析的字体。
+fn scan_any_font() -> Option<Face> {
+    let mut dirs: Vec<std::path::PathBuf> = Vec::new();
+    if let Ok(w) = std::env::var("WINDIR") {
+        dirs.push(std::path::Path::new(&w).join("Fonts"));
+    }
+    if let Ok(w) = std::env::var("SystemRoot") {
+        dirs.push(std::path::Path::new(&w).join("Fonts"));
+    }
+    for d in ["/usr/share/fonts", "/usr/local/share/fonts"] {
+        dirs.push(std::path::PathBuf::from(d));
+    }
+    if let Ok(h) = std::env::var("HOME") {
+        dirs.push(std::path::Path::new(&h).join(".fonts"));
+        dirs.push(std::path::Path::new(&h).join(".local/share/fonts"));
+    }
+    for d in dirs {
+        if let Some(f) = scan_font_dir(&d, 0) {
+            return Some(f);
+        }
+    }
+    None
+}
+
+fn scan_font_dir(dir: &std::path::Path, depth: u32) -> Option<Face> {
+    if depth > 3 {
+        return None;
+    }
+    let mut entries: Vec<std::path::PathBuf> = std::fs::read_dir(dir)
+        .ok()?
+        .flatten()
+        .map(|e| e.path())
+        .collect();
+    entries.sort();
+    for p in entries.iter().filter(|p| p.is_file()) {
+        let ext = p
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if ext != "ttf" && ext != "ttc" {
+            continue;
+        }
+        if let Some(s) = p.to_str() {
+            if let Some(f) = Face::load(s) {
+                return Some(f);
+            }
+        }
+    }
+    for p in entries.iter().filter(|p| p.is_dir()) {
+        if let Some(f) = scan_font_dir(p, depth + 1) {
+            return Some(f);
+        }
+    }
+    None
+}
 
 impl Clone for Fonts {
     /// 只复制字面引用（`Rc`），字形缓存重新开始。
@@ -564,7 +641,7 @@ impl Clone for Fonts {
 }
 
 impl Fonts {
-    /// 从系统字体目录加载（Linux 常见路径），找不到就用可用的任意一款兜底。
+    /// 从系统字体目录加载（Linux 与 Windows 常见路径），一个都读不到就扫目录兜底。
     pub fn load_system() -> Fonts {
         let mut faces: Vec<Rc<Face>> = Vec::new();
         let mut latin = [0usize; 4];
@@ -591,6 +668,13 @@ impl Fonts {
                 faces.push(Rc::new(f));
                 cjk = Some(faces.len() - 1);
                 break;
+            }
+        }
+        if faces.is_empty() {
+            // 候选表全落空（精简过的容器、非 Linux/Windows 系统）：
+            // 扫一遍系统字体目录，挑第一份能解析的字体，避免退化成"一个字都画不出"。
+            if let Some(f) = scan_any_font() {
+                faces.push(Rc::new(f));
             }
         }
         let cjk = cjk.unwrap_or(latin[0]);
@@ -647,6 +731,10 @@ impl Fonts {
     }
 
     fn face_for(&self, c: char, weight: Weight) -> usize {
+        // 一个字体都没加载到：返回 0，由 `glyph` 里的 `get` 判空后走空字形
+        if self.faces.is_empty() {
+            return 0;
+        }
         let is_wide = c as u32 >= 0x2E80;
         if is_wide && self.faces[self.cjk].has_glyph(c) {
             return self.cjk;
@@ -672,7 +760,10 @@ impl Fonts {
         if let Some(g) = self.cache.borrow().get(&key) {
             return Some(g.clone());
         }
-        let face = self.faces[face_idx].clone();
+        let face = match self.faces.get(face_idx) {
+            Some(f) => f.clone(),
+            None => return None,
+        };
         let size = px_q as f32 / 4.0;
         let gid = face.glyph_index(c);
         let advance = face.advance(gid) * size;

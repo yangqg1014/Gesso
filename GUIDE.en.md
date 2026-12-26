@@ -1058,10 +1058,18 @@ if let Some(mut backend) = gesso::platform::open(1180, 780, "Title") {
 
 | Backend | How | Dependency | Status |
 | --- | --- | --- | --- |
-| `x11` | `dlopen("libX11.so.6")` → `XCreateSimpleWindow` + `XPutImage` | libX11 at runtime only; nothing linked at build time | tested on Linux |
-| `win32` | `dlopen("user32.dll")` → predefined `STATIC` class + `StretchDIBits` | ships with Windows | complete and compiling, **not tested on Windows** |
+| `x11` | `dlopen("libX11.so.6")` → `XCreateSimpleWindow` + `XPutImage` | libX11 at runtime only; nothing linked at build time | verified on Linux: window, hover, click, wheel |
+| `win32` | `LoadLibraryA("user32.dll" / "gdi32.dll")` + `GetProcAddress` → predefined `STATIC` class + `StretchDIBits` | ships with Windows (`kernel32` is linked by `std`) | verified on Windows: window, hover, click, wheel, live resize, clean exit |
 
-Both load at runtime with `dlopen`: no `build.rs`, no `#[link]`. If the library is missing they return `None` and you can fall back to offscreen rendering. Pixel conversion (RGBA → BGRA) is handled inside the backends.
+Both modules are compiled per target (`#[cfg(target_os = "linux")]` / `#[cfg(target_os = "windows")]`) — keep them apart. On Windows (LLP64) `c_ulong` is 32-bit, so X11's 64-bit `Atom` on Linux (LP64) is not the same type; compiling both breaks the build.
+
+Win32 does not use `dlopen`: `user32` / `gdi32` are opened with `LoadLibraryA`, symbols fetched with `GetProcAddress`. Still runtime-resolved, still no `#[link]`. If a library is missing the backend returns `None` and you can fall back to offscreen rendering. Pixel conversion (RGBA → BGRA) is handled inside the backends.
+
+**Two Win32 traps**, both caused by using the predefined `STATIC` class (no `WndProc` of our own):
+
+- `WM_SIZE` never arrives. `SetWindowPos` sends it *synchronously* to the window procedure; it is not queued, and the predefined class swallows it. `pump()` therefore re-reads `GetClientRect` every round and only then emits `Event::Resize`.
+- The same applies at creation time. A 1180×780 outer window has a 1164×741 client area, so the backend measures the client rect right after `CreateWindowExW`; without that the first frame is laid out too large and clipped bottom-right.
+- `platform::run` also syncs `app`'s size to `backend.size()` before the first frame, which benefits custom backends too.
 
 ### 12.2 The `Backend` trait (bring your own window)
 

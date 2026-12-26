@@ -16,13 +16,13 @@ cargo add gesso
 
 ![Gesso 组件总览（浅色主题）](https://cdn.jsdelivr.net/gh/yangqg1014/Gesso@main/screenshots/gesso-hero-light.png)
 
-**English** — *Gesso is a dependency-free, `std`-only declarative UI toolkit for Rust: flex layout, design tokens, 30+ widgets (virtualized table, tree, AI panel), TrueType rasterization, a software rasterizer, a PNG codec, and `dlopen`-backed X11 / Win32 window backends. The same `Element` tree renders to a pixel-perfect PNG or runs in a real window. Full manual: [GUIDE.en.md](https://github.com/yangqg1014/Gesso/blob/main/GUIDE.en.md).*
+**English** — *Gesso is a dependency-free, `std`-only declarative UI toolkit for Rust: flex layout, design tokens, 30+ widgets (virtualized table, tree, AI panel), TrueType rasterization, a software rasterizer, a PNG codec, and runtime-loaded X11 / Win32 window backends (both verified on real machines). The same `Element` tree renders to a pixel-perfect PNG or runs in a real window. Full manual: [GUIDE.en.md](https://github.com/yangqg1014/Gesso/blob/main/GUIDE.en.md).*
 
 ---
 
 ## 它是什么
 
-一套**只用 `std` 写出来**的声明式 UI 框架：自带弹性布局、设计令牌、控件库（含虚拟滚动表格）、TrueType 字形栅格化与软件光栅器，外加一个最小事件循环和两个运行时 `dlopen` 的窗口后端（X11 / Win32）。既能直接输出 2× 高清 PNG，也能开真窗口跑起来——两条路用的是同一棵 `Element` 树。
+一套**只用 `std` 写出来**的声明式 UI 框架：自带弹性布局、设计令牌、控件库（含虚拟滚动表格）、TrueType 字形栅格化与软件光栅器，外加一个最小事件循环和两个运行时加载的窗口后端（X11 / Win32，都已在真机跑通）。既能直接输出 2× 高清 PNG，也能开真窗口跑起来——两条路用的是同一棵 `Element` 树。
 
 ```
 cargo run --release --example gallery     # 组件总览（浅色 + 深色，自动高度）
@@ -76,7 +76,7 @@ cargo run --release --example bench       # 光栅/布局微基准（文档里�
 | 布局 | Row / Column / Stack，flex grow、gap、padding、align/justify/self_align、绝对定位、文本换行测量 |
 | 字体 | 直接读系统 TTF/TTC，中英混排自动回退（Latin 用 Lato，CJK 用 DroidSansFallback） |
 
-窗口和输入也是自己接的：`app.rs` 是运行时（状态 + 事件 + 命中测试 + 两遍收敛的重绘），`platform/` 里两个后端用 `dlopen` 直接摸 `libX11` / `user32`，运行时库不在就返回 `None`，退化成离屏渲染。
+窗口和输入也是自己接的：`app.rs` 是运行时（状态 + 事件 + 命中测试 + 两遍收敛的重绘），`platform/` 里两个后端分别用 `dlopen` 摸 `libX11`、用 `LoadLibraryA` 摸 `user32`/`gdi32`，运行时库不在就返回 `None`，退化成离屏渲染。
 
 ---
 
@@ -156,7 +156,7 @@ src/
 ├── ai.rs        AI 控件：对话面板 / 思考中 / 流式光标 + OpenAiCompat（curl）与 Transport
 ├── app.rs       运行时：State + Event + Key + 每帧重建（含两遍收敛的 hover）
 ├── platform/    窗口后端：x11.rs（dlopen libX11，UTF-8 标题 + XLookupString）、
-│                win32.rs（dlopen user32，TranslateMessage/WM_CHAR）
+│                win32.rs（LoadLibraryA user32/gdi32，TranslateMessage/WM_CHAR）
 └── widgets.rs   Ui：30+ 控件的构造函数
 ```
 
@@ -309,14 +309,19 @@ fn main() {
 - **两遍收敛**：画完立刻按新布局重算 hover，变了就再画一遍。所以同时来"滚轮 + 移动"时高亮也不会慢一帧；
 - 命中测试走 `layout::hit_test_key`，返回元素上最近的 `key`，按钮 / 行 / 导航项都直接可用。
 
-`platform::run` 会按顺序尝试两个后端，都拿不到就返回错误（可以退回离屏出图）：
+`platform::run` 按目标平台选后端（Linux → X11，Windows → Win32），拿不到就返回错误（可以退回离屏出图）：
 
 | 后端 | 做法 | 状态 |
 | --- | --- | --- |
-| `x11.rs` | `dlopen("libX11.so.6")` + `XCreateSimpleWindow` + `XPutImage` | 已在本机 X11 实测：开窗、悬浮、点击选中、滚轮 |
-| `win32.rs` | `dlopen("user32.dll")` + 预置类 `STATIC` + `StretchDIBits` | 代码路径完整、可编译，Windows 上未实测 |
+| `x11.rs` | `dlopen("libX11.so.6")` + `XCreateSimpleWindow` + `XPutImage` | Linux 实测：开窗、悬浮、点击选中、滚轮 |
+| `win32.rs` | `LoadLibraryA("user32.dll" / "gdi32.dll")` + 预置类 `STATIC` + `StretchDIBits` | Windows 实测：开窗、悬浮、点击选中、滚轮、拖拽改尺寸重排、关窗正常退出 |
 
-两个后端都是运行时 `dlopen`：不写 `build.rs`、不加 `#[link]`，没有库就返回 `None`。像素格式是 RGBA → BGRA 转换，窗口尺寸变化时会重建 `XImage` / `DIB`。
+两个后端都是运行时取符号：X11 走 `dlopen`，Win32 走 `LoadLibraryA` + `GetProcAddress`（`kernel32` 由 `std` 保证已链接）。不写 `build.rs`、不加 `#[link]`，没有库就返回 `None`。像素格式是 RGBA → BGRA 转换，窗口尺寸变化时会重建 `XImage` / `DIB`。
+
+两处平台细节是踩出来的，值得记住：
+
+- **平台模块必须按 `#[cfg]` 隔开**。X11 的 `c_ulong` 在 Windows（LLP64）上是 32 位，跟 Linux（LP64）的 64 位 `Atom` 不等价，混编直接编译失败。
+- **`WM_SIZE` 收不到**。它是 `SetWindowPos` 同步发给窗口过程的，不是投递到消息队列；本后端用系统预置 `STATIC` 类、没有自己的 `WndProc`，所以 `pump()` 每轮自己量一次 `GetClientRect`，变了才补一个 `Event::Resize`。同理，`CreateWindowExW` 期间的 `WM_SIZE` 也拿不到，开窗后必须立刻量一次客户区，否则首帧会按外框尺寸画、右下一截被裁掉。
 
 ```bash
 cargo run --release --example window            # 开窗（X11 / Win32）
@@ -340,6 +345,9 @@ cargo run --release --example window -- --shot out.png --scale 2 --hover 600,240
 | `smoke.png` | 字体/图标/控件冒烟页 |
 | `window-{light,dark}.png` | 交互 demo（虚拟滚动 10 万行 + 悬浮 / 选中） |
 | `window-x11.png` | X11 真窗口截屏（后端实测证据） |
+| `gesso-win32-window.png` | Windows 真窗口截屏（Win32 后端实测证据，1164×741 客户区） |
+| `gesso-win32-resized.png` | 同一窗口拖到 904×601：弹性重排 + 列自动收起 |
+| `gesso-win32-click.png` | Win32 悬停 / 点击侧栏切换 / 滚轮 144px 之后的一帧 |
 | `guide-basics.png` / `guide-table.png` | `GUIDE.md` / `GUIDE.en.md` 的示例页（`examples/guide.rs` 输出） |
 | `guide-scroll.png` | 滚动视口：视口 240 / offset 70，顶部露出半行（`examples/snippets.rs` 输出） |
 | `guide-image.png` | 位图：PNG 解码 → 最近邻 / 双线性 / 圆角裁剪（`examples/snippets.rs` 输出） |
@@ -352,9 +360,9 @@ cargo run --release --example window -- --shot out.png --scale 2 --hover 600,240
 
 ## 9. 已知边界 & Roadmap
 
-当前版本（0.1.0）刻意只做"渲染内核"，所以：
+当前版本（0.1.x）刻意只做"渲染内核"，所以：
 
-- [x] 运行时（`app::App` + `Event` + 两遍 hover 收敛）与窗口后端（X11 已实测 / Win32 待实测）
+- [x] 运行时（`app::App` + `Event` + 两遍 hover 收敛）与窗口后端（X11、Win32 均已在真机实测：开窗 / 悬浮 / 点击 / 滚轮 / 改尺寸重排 / 关窗退出）
 - [x] 表格虚拟滚动、固定表头、行 key 命中、选中行
 - [x] 树形控件（展开态由应用持有，行 key 用下标路径；虚拟视口 + 引导线）
 - [x] AI 控件 + 接入层（`AiState` 状态机、`OpenAiCompat` 走 curl、`Transport` 可换自己的 HTTP）
