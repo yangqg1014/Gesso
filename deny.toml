@@ -1,0 +1,8 @@
+# cargo-deny 配置：只放行宽松许可，把 GPL/AGPL 这类 copyleft 挡在门外。
+# 现在 gesso 是零依赖，这条检查必然通过；它的作用是防止以后某次 PR 拉进不该拉的依赖。
+[licenses]
+allow = ["MIT", "Apache-2.0", "Apache-2.0 WITH LLVM-exception", "BSD-2-Clause", "BSD-3-Clause", "ISC", "Unicode-3.0", "Zlib", "OFL-1.1", "CC0-1.0", "Unlicense"]
+confidence-threshold = 0.9
+
+[bans]
+multiple-versions = "warn"

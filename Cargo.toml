@@ -1,12 +1,15 @@
 [package]
 name = "gesso"
-version = "0.1.0"
+version = "0.1.2"
 edition = "2021"
 rust-version = "1.70"
 description = "Gesso — a tiny, dependency-free, retained-mode Rust UI toolkit that renders pixel-perfect interfaces to PNG"
 license = "MIT OR Apache-2.0"
 keywords = ["ui", "gui", "renderer", "design-system", "no-deps"]
 categories = ["gui"]
+documentation = "https://docs.rs/gesso"
+repository = "https://github.com/yangqg1014/Gesso"
+homepage = "https://github.com/yangqg1014/Gesso#readme"
 readme = "README.md"
 # 发布到 crates.io 的包容纳源码 / 文档 / 许可，截图只在仓库与 zip 里
 # （2× 截图一共 30+ MB，超过 crates.io 的 10 MB 上限）

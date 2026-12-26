@@ -2,6 +2,25 @@
 
 > 零依赖 · 声明式 · 像素级精致的 Rust UI 工具包
 
+[![crates.io](https://img.shields.io/crates/v/gesso.svg)](https://crates.io/crates/gesso)
+[![downloads](https://img.shields.io/crates/d/gesso.svg)](https://crates.io/crates/gesso)
+[![docs.rs](https://docs.rs/gesso/badge.svg)](https://docs.rs/gesso)
+[![license](https://img.shields.io/crates/l/gesso.svg)](#10-许可)
+[![MSRV](https://img.shields.io/badge/MSRV-1.70-blue.svg)](#)
+[![dependencies](https://img.shields.io/badge/dependencies-0-brightgreen.svg)](#)
+
+```bash
+cargo add gesso
+```
+
+![Gesso 组件总览（浅色主题）](https://cdn.jsdelivr.net/gh/yangqg1014/Gesso@main/screenshots/gesso-hero-light.png)
+
+**English** — *Gesso is a dependency-free, `std`-only declarative UI toolkit for Rust: flex layout, design tokens, 30+ widgets (virtualized table, tree, AI panel), TrueType rasterization, a software rasterizer, a PNG codec, and `dlopen`-backed X11 / Win32 window backends. The same `Element` tree renders to a pixel-perfect PNG or runs in a real window. Full manual: [GUIDE.en.md](https://github.com/yangqg1014/Gesso/blob/main/GUIDE.en.md).*
+
+---
+
+## 它是什么
+
 一套**只用 `std` 写出来**的声明式 UI 框架：自带弹性布局、设计令牌、控件库（含虚拟滚动表格）、TrueType 字形栅格化与软件光栅器，外加一个最小事件循环和两个运行时 `dlopen` 的窗口后端（X11 / Win32）。既能直接输出 2× 高清 PNG，也能开真窗口跑起来——两条路用的是同一棵 `Element` 树。
 
 ```
@@ -16,7 +35,7 @@ cargo run --release --example bench       # 光栅/布局微基准（文档里�
 
 > 一定要用 `--release`：逐像素光栅化在 debug 下慢几十倍。
 
-**想直接上手写界面？读 [`GUIDE.md`](GUIDE.md)（[English](GUIDE.en.md)）**——那是面向使用者的完整手册（布局 / 文本 / 主题 / 30+ 控件 / 自绘 / 表格 / 交互运行时 / 接自己的窗口 / 16 条常见坑 / API 索引）。本 README 讲的是它为什么长这样。
+**想直接上手写界面？读 [`GUIDE.md`](https://github.com/yangqg1014/Gesso/blob/main/GUIDE.md)（[English](https://github.com/yangqg1014/Gesso/blob/main/GUIDE.en.md)）**——那是面向使用者的完整手册（布局 / 文本 / 主题 / 30+ 控件 / 自绘 / 表格 / 交互运行时 / 接自己的窗口 / 16 条常见坑 / API 索引）。本 README 讲的是它为什么长这样。
 
 ---
 
@@ -355,11 +374,11 @@ cargo run --release --example window -- --shot out.png --scale 2 --hover 600,240
 
 MIT OR Apache-2.0 双许可，任选其一：
 
-- [`LICENSE-MIT`](LICENSE-MIT)
-- [`LICENSE-APACHE`](LICENSE-APACHE)
+- [`LICENSE-MIT`](https://github.com/yangqg1014/Gesso/blob/main/LICENSE-MIT)
+- [`LICENSE-APACHE`](https://github.com/yangqg1014/Gesso/blob/main/LICENSE-APACHE)
 
 每个源文件头部带 `SPDX-License-Identifier: MIT OR Apache-2.0`，方便下游做许可证扫描。
 
 **和 GPL 的关系**：Gesso 自身不含 GPL/AGPL 代码，也不会把 GPL 传染给你的项目。反向使用时——GPLv3/AGPLv3 项目取任一支都行；**GPLv2-only 项目请取 MIT 那一支**（Apache-2.0 与 GPLv2 不兼容）。详见 `THIRD-PARTY.md` 第 6 节。
 
-**第三方情况**：编译期零依赖（`Cargo.lock` 里只有 `gesso` 自己），仓库里不含任何第三方源码、二进制或字体文件；运行时只会 `dlopen` 系统的 `libX11` / `user32`，字体从系统目录读取，AI 客户端可选地调用 `curl`。细节（含字体许可、算法出处、商标说明）见 [`THIRD-PARTY.md`](THIRD-PARTY.md)。
+**第三方情况**：编译期零依赖（`Cargo.lock` 里只有 `gesso` 自己），仓库里不含任何第三方源码、二进制或字体文件；运行时只会 `dlopen` 系统的 `libX11` / `user32`，字体从系统目录读取，AI 客户端可选地调用 `curl`。细节（含字体许可、算法出处、商标说明）见 [`THIRD-PARTY.md`](https://github.com/yangqg1014/Gesso/blob/main/THIRD-PARTY.md)。
