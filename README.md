@@ -348,6 +348,7 @@ cargo run --release --example window -- --shot out.png --scale 2 --hover 600,240
 | `gesso-win32-window.png` | Windows 真窗口截屏（Win32 后端实测证据，1164×741 客户区） |
 | `gesso-win32-resized.png` | 同一窗口拖到 904×601：弹性重排 + 列自动收起 |
 | `gesso-win32-click.png` | Win32 悬停 / 点击侧栏切换 / 滚轮 144px 之后的一帧 |
+| `gesso-win32-downstream.png` | **从 crates.io 装 0.1.4 的下游项目**在 Windows 开窗实拍（悬停 `nav.3` + 滚轮 48px） |
 | `guide-basics.png` / `guide-table.png` | `GUIDE.md` / `GUIDE.en.md` 的示例页（`examples/guide.rs` 输出） |
 | `guide-scroll.png` | 滚动视口：视口 240 / offset 70，顶部露出半行（`examples/snippets.rs` 输出） |
 | `guide-image.png` | 位图：PNG 解码 → 最近邻 / 双线性 / 圆角裁剪（`examples/snippets.rs` 输出） |
