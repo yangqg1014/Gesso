@@ -2,6 +2,7 @@
 
 > 零依赖 · 声明式 · 像素级精致的 Rust UI 工具包
 
+[![CI](https://github.com/yangqg1014/Gesso/actions/workflows/ci.yml/badge.svg)](https://github.com/yangqg1014/Gesso/actions/workflows/ci.yml)
 [![crates.io](https://img.shields.io/crates/v/gesso.svg)](https://crates.io/crates/gesso)
 [![downloads](https://img.shields.io/crates/d/gesso.svg)](https://crates.io/crates/gesso)
 [![docs.rs](https://docs.rs/gesso/badge.svg)](https://docs.rs/gesso)
