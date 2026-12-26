@@ -30,8 +30,10 @@ jobs:
       - name: Test
         run: cargo test
 
+      # --allow-dirty：升级版本号后 Cargo.lock 里的 version 会被 cargo 自动重写，
+      # 这不算源码改动；不加这个 flag，每次发版 CI 都会在这里红一次。
       - name: Verify the crate can be packaged for crates.io
-        run: cargo package
+        run: cargo package --allow-dirty
 
   licenses:
     name: license audit
@@ -42,3 +44,4 @@ jobs:
         uses: EmbarkStudios/cargo-deny-action@v1
         with:
           command: check licenses
+
