@@ -11,9 +11,9 @@
 //!
 //! ```no_run
 //! # use gesso::prelude::*;
-//! # use gesso::ai::{AiState, ChatMessage, OpenAiCompat};
+//! # use gesso::ai::{AiState, OpenAiCompat};
 //! let mut st = AiState::new("写一段介绍 Gesso 的文案");
-//! st.push(ChatMessage::user("介绍一下自己"));
+//! st.push_user("介绍一下自己");
 //! let body = st.request_body("gpt-4o-mini");
 //! # let _ = body;
 //! ```
