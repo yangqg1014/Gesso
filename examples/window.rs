@@ -17,6 +17,8 @@ use gesso::theme::Tone;
 
 const TOTAL: usize = 100_000;
 const ROW_H: f32 = 44.0;
+/// 窗口标题：自检要用它把 HWND 找回来
+const TITLE: &str = "Gesso · 任务队列";
 
 const NAMES: [(&str, &str, &str); 12] = [
     ("陈默", "CM", "设计系统"),
@@ -316,6 +318,7 @@ fn main() {
     let mut dark = false;
     let mut w = 1180.0f32;
     let mut h = 780.0f32;
+    let mut selftest = false;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -350,6 +353,10 @@ fn main() {
                 dark = true;
                 i += 1;
             }
+            "--selftest" => {
+                selftest = true;
+                i += 1;
+            }
             _ => i += 1,
         }
     }
@@ -380,6 +387,14 @@ fn main() {
         }
     });
 
+    // --selftest：开后窗，用**真实鼠标**（SetCursorPos + SendInput，跟人手一样）
+    // 点一下控件、拖标题栏、拉右下角边框，逐项打印 PASS/FAIL，退出码即结论。
+    // 框架升级后跑一次就知道"窗口还能不能动"，不用再靠肉眼。
+    if selftest {
+        let code = selfcheck::run(&mut app);
+        std::process::exit(code);
+    }
+
     match shot {
         Some(path) => {
             // 离屏回放：先滚轮，再悬浮，最后出一张高清图
@@ -400,10 +415,352 @@ fn main() {
             );
         }
         None => {
-            if let Err(e) = gesso::platform::run(&mut app, "Gesso · 任务队列") {
+            if let Err(e) = gesso::platform::run(&mut app, TITLE) {
                 eprintln!("开窗失败：{e}（可以加 --shot out.png 走离屏渲染）");
                 std::process::exit(1);
             }
+        }
+    }
+}
+
+// ============================================================================
+// --selftest：Windows 真机交互自检
+// ============================================================================
+
+#[cfg(not(target_os = "windows"))]
+mod selfcheck {
+    use super::*;
+
+    /// 自检只验证 Win32 后端的窗口交互（X11 没有等价的"系统窗口边框"流程）
+    pub fn run(_app: &mut App) -> i32 {
+        println!("[selftest] 跳过：这一段只验证 Win32 后端的标题栏 / 边框 / 点击，请在 Windows 上跑");
+        0
+    }
+}
+
+#[cfg(target_os = "windows")]
+mod selfcheck {
+    use super::{App, Event, TITLE, CLICKS};
+    use gesso::platform::{self, Backend};
+    use std::ffi::c_void;
+    use std::sync::atomic::Ordering;
+    use std::time::{Duration, Instant};
+
+    // 这一段是**测试脚手架**，可以直接静态链接 user32（框架本体仍然运行时取符号）。
+    #[link(name = "user32")]
+    extern "system" {
+        fn EnumWindows(cb: unsafe extern "system" fn(*mut c_void, isize) -> i32, lp: isize) -> i32;
+        fn GetWindowTextW(h: *mut c_void, buf: *mut u16, n: i32) -> i32;
+        fn GetWindowRect(h: *mut c_void, r: *mut i32) -> i32;
+        fn ClientToScreen(h: *mut c_void, p: *mut i32) -> i32;
+        fn SetCursorPos(x: i32, y: i32) -> i32;
+        fn SendInput(n: u32, inputs: *mut Input, size: i32) -> u32;
+        fn SetForegroundWindow(h: *mut c_void) -> i32;
+        fn GetForegroundWindow() -> *mut c_void;
+        fn GetWindowThreadProcessId(h: *mut c_void, pid: *mut u32) -> u32;
+        fn AttachThreadInput(a: u32, b: u32, attach: i32) -> i32;
+        fn BringWindowToTop(h: *mut c_void) -> i32;
+        fn OpenInputDesktop(flags: u32, inherit: i32, access: u32) -> *mut c_void;
+        fn CloseDesktop(h: *mut c_void) -> i32;
+    }
+
+    extern "system" {
+        fn GetCurrentThreadId() -> u32;
+    }
+
+    /// MOUSEINPUT（x64：32 字节）+ INPUT（40 字节），只用左键，够验证点与拖
+    #[repr(C)]
+    struct MouseInput {
+        dx: i32,
+        dy: i32,
+        data: u32,
+        flags: u32,
+        time: u32,
+        extra: usize,
+    }
+
+    #[repr(C)]
+    struct Input {
+        kind: u32,
+        _pad: u32,
+        mi: MouseInput,
+    }
+
+    const LEFTDOWN: u32 = 0x0002;
+    const LEFTUP: u32 = 0x0004;
+
+    fn send(flags: u32) {
+        let mut input = Input {
+            kind: 0,
+            _pad: 0,
+            mi: MouseInput { dx: 0, dy: 0, data: 0, flags, time: 0, extra: 0 },
+        };
+        unsafe {
+            SendInput(1, &mut input, std::mem::size_of::<Input>() as i32);
+        }
+    }
+
+    fn sleep(ms: u64) {
+        std::thread::sleep(Duration::from_millis(ms));
+    }
+
+    struct Ctx {
+        title: Vec<u16>,
+        found: *mut c_void,
+    }
+
+    unsafe extern "system" fn enum_cb(h: *mut c_void, lp: isize) -> i32 {
+        let ctx = &mut *(lp as *mut Ctx);
+        let mut buf = [0u16; 256];
+        let n = GetWindowTextW(h, buf.as_mut_ptr(), buf.len() as i32);
+        if n > 0 && buf[..n as usize] == ctx.title[..ctx.title.len().saturating_sub(1)] {
+            ctx.found = h;
+            return 0; // 停止枚举
+        }
+        1
+    }
+
+    fn find(title: &str) -> *mut c_void {
+        let mut ctx = Ctx { title: title.encode_utf16().chain(std::iter::once(0)).collect(), found: std::ptr::null_mut() };
+        unsafe {
+            EnumWindows(enum_cb, &mut ctx as *mut Ctx as isize);
+        }
+        ctx.found
+    }
+
+    /// `[left, top, right, bottom]`
+    fn rect(h: *mut c_void) -> [i32; 4] {
+        let mut r = [0i32; 4];
+        unsafe {
+            GetWindowRect(h, r.as_mut_ptr());
+        }
+        r
+    }
+
+    /// 把客户区坐标换成屏幕坐标
+    fn client_to_screen(h: *mut c_void, x: i32, y: i32) -> (i32, i32) {
+        let mut p = [x, y];
+        unsafe {
+            ClientToScreen(h, p.as_mut_ptr());
+        }
+        (p[0], p[1])
+    }
+
+    /// 抢前台：前台锁会挡住 `SetForegroundWindow`，先挂到当前前台线程上
+    fn focus(h: *mut c_void) -> bool {
+        unsafe {
+            let mut pid = 0u32;
+            let fg = GetWindowThreadProcessId(GetForegroundWindow(), &mut pid);
+            let me = GetCurrentThreadId();
+            if fg != 0 && fg != me {
+                AttachThreadInput(me, fg, 1);
+            }
+            BringWindowToTop(h);
+            SetForegroundWindow(h);
+            if fg != 0 && fg != me {
+                AttachThreadInput(me, fg, 0);
+            }
+            GetForegroundWindow() == h
+        }
+    }
+
+    /// 输入桌面是否被锁屏 / 安全桌面占着（此时任何 SendInput 都到不了应用）
+    fn input_locked() -> bool {
+        unsafe {
+            let d = OpenInputDesktop(0, 0, 0x0100); // DESKTOP_READOBJECTS
+            if d.is_null() {
+                true
+            } else {
+                CloseDesktop(d);
+                false
+            }
+        }
+    }
+
+    fn click(x: i32, y: i32) {        unsafe {
+            SetCursorPos(x, y);
+        }
+        sleep(120);
+        send(LEFTDOWN);
+        sleep(90);
+        send(LEFTUP);
+    }
+
+    /// 单跳拖动：一次大位移，不和系统 modal 移动/缩放循环互相反馈
+    fn drag(x: i32, y: i32, dx: i32, dy: i32) {
+        unsafe {
+            SetCursorPos(x, y);
+        }
+        sleep(150);
+        send(LEFTDOWN);
+        sleep(200);
+        unsafe {
+            SetCursorPos(x + dx, y + dy);
+        }
+        sleep(350);
+        send(LEFTUP);
+    }
+
+    fn paint(app: &mut App, backend: &mut Box<dyn Backend>) {
+        let c = app.render();
+        backend.present(c);
+    }
+
+    /// 一边泵事件一边等输入脚本线程跑完。
+    ///
+    /// **必须开线程发输入**：标题栏 / 边框的拖动是系统在 `DispatchMessageW` 里起的
+    /// modal 循环，会阻塞当前线程；同一线程既进循环又发"抬起"，直接互锁。
+    fn drive(
+        app: &mut App,
+        backend: &mut Box<dyn Backend>,
+        script: impl FnOnce() + Send + 'static,
+        budget_ms: u64,
+    ) -> Vec<Event> {
+        let worker = std::thread::spawn(script);
+        let start = Instant::now();
+        let mut seen = Vec::new();
+        while start.elapsed() < Duration::from_millis(budget_ms) && !worker.is_finished() {
+            for ev in backend.pump() {
+                seen.push(ev);
+                app.dispatch(ev);
+            }
+            paint(app, backend);
+            sleep(8);
+        }
+        let _ = worker.join();
+        for ev in backend.pump() {
+            seen.push(ev);
+            app.dispatch(ev);
+        }
+        paint(app, backend);
+        seen
+    }
+
+    fn verdict(ok: bool, detail: &str) -> bool {
+        println!("{} {}", if ok { "PASS" } else { "FAIL" }, detail);
+        ok
+    }
+
+    pub fn run(app: &mut App) -> i32 {
+        let (w, h) = app.size();
+        let mut backend = match platform::open(w as u32, h as u32, TITLE) {
+            Some(b) => b,
+            None => {
+                println!("[selftest] 打不开窗口后端，无法自检");
+                return 2;
+            }
+        };
+        let (bw, bh) = backend.size();
+        if (bw - w).abs() >= 0.5 || (bh - h).abs() >= 0.5 {
+            app.dispatch(Event::Resize(bw, bh));
+        }
+        for _ in 0..3 {
+            paint(app, &mut backend);
+            sleep(80);
+        }
+
+        let hwnd = find(TITLE);
+        if hwnd.is_null() {
+            println!("[selftest] 找不到窗口 HWND（标题 '{TITLE}'），无法自检");
+            return 2;
+        }
+        let fg = focus(hwnd);
+        if !fg && input_locked() {
+            // 锁屏 / 安全桌面占着输入：SendInput 一定到不了，这时候判 FAIL 是冤枉框架
+            println!("[selftest] 跳过：桌面被锁屏（或安全桌面）占着，真实输入进不来；解锁后重跑同一条命令即可");
+            return 3;
+        }
+        if !fg {
+            println!("[selftest] 提示：窗口抢不到前台，输入可能被别的窗口截走；下面结论仅供参考");
+        }
+
+        let r0 = rect(hwnd);
+        let (ox, oy) = client_to_screen(hwnd, 0, 0);
+        println!(
+            "[selftest] 窗口 {}×{} @ ({}, {})，客户区原点 ({}, {})",
+            r0[2] - r0[0],
+            r0[3] - r0[1],
+            r0[0],
+            r0[1],
+            ox,
+            oy
+        );
+
+        let mut pass = 0;
+        let mut total = 0;
+
+        // ---- 1. 点击：侧栏导航项，连点两次都要到 ----
+        total += 1;
+        let before = CLICKS.load(Ordering::Relaxed);
+        let mut hit_key = None;
+        // 侧栏 6 个导航项，取几个候选点轮着点，layout 变了也不至于完全点空
+        for cy in [120, 161, 203, 245, 287, 329] {
+            let (sx, sy) = client_to_screen(hwnd, 62, cy);
+            drive(app, &mut backend, move || click(sx, sy), 400);
+            if let Some(k) = app.take_click() {
+                hit_key = Some(k);
+                break;
+            }
+        }
+        // 同一个点再点一次：验证"同控件连点"也能派发
+        if hit_key.is_some() {
+            for cy in [120, 161, 203, 245, 287, 329] {
+                let (sx, sy) = client_to_screen(hwnd, 62, cy);
+                drive(app, &mut backend, move || click(sx, sy), 400);
+                if app.take_click().is_some() {
+                    break;
+                }
+            }
+        }
+        let after = CLICKS.load(Ordering::Relaxed);
+        let clicks_ok = hit_key.is_some() && after - before >= 2;
+        pass += verdict(
+            clicks_ok,
+            &format!(
+                "点击侧栏同一项 2 次 → 派发 {} 次（key={}）",
+                after - before,
+                hit_key.as_deref().unwrap_or("—")
+            ),
+        ) as i32;
+
+        // ---- 2. 拖标题栏：位移要等于命令的 (+120, +60) ----
+        total += 1;
+        let r1 = rect(hwnd);
+        let cx = r1[0] + (r1[2] - r1[0]) / 2;
+        let cy = r1[1] + 16; // 标题栏中间
+        drive(app, &mut backend, move || drag(cx, cy, 120, 60), 1200);
+        let r2 = rect(hwnd);
+        let (dx, dy) = (r2[0] - r1[0], r2[1] - r1[1]);
+        pass += verdict(
+            (dx - 120).abs() <= 4 && (dy - 60).abs() <= 4,
+            &format!("拖标题栏 (+120,+60) → ({}, {}) → ({}, {})，实际位移 ({dx:+}, {dy:+})", r1[0], r1[1], r2[0], r2[1]),
+        ) as i32;
+
+        // ---- 3. 拉右下角边框：尺寸要变大 (+140, +70)，并收到 Event::Resize ----
+        total += 1;
+        let r3 = rect(hwnd);
+        let (sw, sh) = (r3[2] - r3[0], r3[3] - r3[1]);
+        let gx = r3[2] - 2;
+        let gy = r3[3] - 2;
+        let events = drive(app, &mut backend, move || drag(gx, gy, 140, 70), 1200);
+        let r4 = rect(hwnd);
+        let (dw, dh) = ((r4[2] - r4[0]) - sw, (r4[3] - r4[1]) - sh);
+        let saw_resize = events.iter().any(|e| matches!(e, Event::Resize(..)));
+        pass += verdict(
+            (dw - 140).abs() <= 4 && (dh - 70).abs() <= 4 && saw_resize,
+            &format!(
+                "拉右下角边框 (+140,+70) → {sw}×{sh} → {}×{}，尺寸变化 ({dw:+}, {dh:+})，Event::Resize {}",
+                r4[2] - r4[0],
+                r4[3] - r4[1],
+                if saw_resize { "有" } else { "没有" }
+            ),
+        ) as i32;
+
+        println!("[selftest] 汇总 {pass}/{total} PASS");
+        if pass == total {
+            0
+        } else {
+            1
         }
     }
 }

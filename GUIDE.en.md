@@ -1108,6 +1108,22 @@ Three companions: `WM_MOUSEACTIVATE` returns `MA_ACTIVATE` (usable on the first 
 
 **`WM_SIZE` is still polled**: `SetWindowPos` sends it *synchronously* to the window procedure instead of queueing it, so `pump()` re-reads `GetClientRect` every round and emits `Event::Resize` only when it changed — and the same holds during `CreateWindowExW`, where a 1180×780 outer window has a 1164×741 client area (skip it and the first frame is clipped bottom-right). `platform::run` also syncs `app`'s size to `backend.size()` before the first frame, which benefits custom backends too.
 
+**One-command self-check on Windows** (run it first after touching the backend):
+
+```bash
+cargo run --release --example window -- --selftest
+```
+
+It opens the demo window and drives it with a **real mouse** (`SetCursorPos` + `SendInput`, exactly like a human — never `PostMessage`):
+
+| Check | Verdict |
+| --- | --- |
+| Click the same sidebar item twice | both dispatched (two `take_click()`, `on_click` count +2) |
+| Drag the title bar by (+120,+60) | window offset delta equals (+120,+60), tolerance ±4px |
+| Drag the bottom-right border by (+140,+70) | client size delta equals (+140,+70) and `Event::Resize` arrives |
+
+Exit codes: `0` all pass, `1` a check failed (actual numbers are printed), `2` no window backend, `3` not verifiable here (when the machine is locked `OpenInputDesktop` returns 0 — the run is skipped instead of blaming the framework). Dragging enters the system's modal loop and blocks the calling thread, so the input script runs on its own thread while the main thread only pumps — sending the button-up from the same thread deadlocks.
+
 ### 12.2 The `Backend` trait (bring your own window)
 
 ```rust

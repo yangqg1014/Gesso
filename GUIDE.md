@@ -1130,6 +1130,22 @@ Win32 侧不 `dlopen`：`user32` / `gdi32` 用 `LoadLibraryA` 拿模块句柄，
 
 **键盘**：两个后端都把按键翻成 `Event::Key`——X11 用 `XLookupString`（走键盘布局与 Shift/CapsLock），Win32 在 `WM_KEYDOWN` 时先 `TranslateMessage` 再收 `WM_CHAR`。可打印字符（含中文，只要有输入法把字符送进 `WM_CHAR`）走 `Key::Char`，编辑/导航键走专用变体；IME 的合成串（还没上屏的拼音）不在范围内（见 11.4）。
 
+**一键盘真机自检**（Windows，框架升级后先跑它再看别的）：
+
+```bash
+cargo run --release --example window -- --selftest
+```
+
+它开后窗后用**真实鼠标**（`SetCursorPos` + `SendInput`，和人手一样，不走 `PostMessage`）逐项验证：
+
+| 检查 | 判定 |
+| --- | --- |
+| 点侧栏同一项两次 | 两次都派发（`take_click()` 各有一次，`on_click` 计数 +2） |
+| 拖标题栏 (+120,+60) | 窗口位移等于 (+120,+60)，容差 ±4px |
+| 拉右下角边框 (+140,+70) | 窗口尺寸变化等于 (+140,+70)，且收到 `Event::Resize` |
+
+退出码：`0` 全过、`1` 有失败（会打印实际数值）、`2` 开不了窗、`3` 环境不可交互（锁屏时 `OpenInputDesktop` 为 0，此时不冤枉框架，直接跳过）。拖动要进系统的 modal 循环、会阻塞当前线程，所以输入脚本走独立线程发，主线程只负责 `pump()`——同一个线程既进循环又发"抬起"会互锁。
+
 ### 12.2 `Backend` trait（接自己的窗口）
 
 ```rust

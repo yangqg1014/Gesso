@@ -328,6 +328,7 @@ fn main() {
 
 ```bash
 cargo run --release --example window            # 开窗（X11 / Win32）
+cargo run --release --example window -- --selftest   # Windows 真机自检：点控件 / 拖标题栏 / 拉右下角边框，逐项打印 PASS/FAIL
 cargo run --release --example bench             # 帧时间拆解 + 单图元微基准
 cargo run --release --example tree_ai           # 树 + AI 面板出图
 cargo run --release --example tree_ai -- --live # 真窗口：点文件夹展开/收起
