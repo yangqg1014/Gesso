@@ -55,6 +55,8 @@ pub enum Event {
     Key(Key),
     /// 窗口尺寸变化
     Resize(f32, f32),
+    /// 系统要求重画（`WM_PAINT`：被遮挡后露出、最小化还原、被别的窗口盖过）
+    Repaint,
     /// 关闭窗口
     Close,
 }
@@ -67,6 +69,12 @@ pub struct State {
     pub hover: Option<String>,
     /// 按下时命中的控件 key
     pub press: Option<String>,
+    /// 这一次「按下 → 抬起」算作一次点击的控件 key。
+    ///
+    /// 后端的一轮 `pump()` 里经常同时拿到 `Down` 和 `Up`：`press` 会被立刻清掉，
+    /// 宿主循环下一轮再去读就什么也没有了（表现就是"点了没反应"）。所以点击
+    /// 结果单独放在这里，由 [`App::take_click`] 取走，或者交给 [`App::on_click`]。
+    pub clicked: Option<String>,
     /// 获得焦点的控件 key（点击即聚焦）
     pub focus: Option<String>,
     /// 滚轮累计位移，视图自己决定怎么解释
@@ -83,6 +91,7 @@ impl State {
             pointer: Point::new(-1.0, -1.0),
             hover: None,
             press: None,
+            clicked: None,
             focus: None,
             wheel: 0.0,
             frames: 0,
@@ -112,6 +121,8 @@ pub struct App {
     last_root: Option<Element>,
     /// 键盘处理器：框架不持有文本状态，由宿主在这里改自己的数据
     on_key: Option<Box<dyn FnMut(Key)>>,
+    /// 点击处理器：一次「按下 + 抬起」触发一次，参数是命中控件的 key
+    on_click: Option<Box<dyn FnMut(&str)>>,
 }
 
 impl App {
@@ -132,6 +143,7 @@ impl App {
             scale,
             last_root: None,
             on_key: None,
+            on_click: None,
         }
     }
 
@@ -163,7 +175,20 @@ impl App {
             }
             Event::Up(x, y) => {
                 self.state.pointer = Point::new(x, y);
-                self.state.press = None;
+                // 抬起点必须还落在按下时的那个控件上，才算一次点击
+                // （按住拖到别的控件再松手 = 取消操作，不是点击）
+                let up_hit = layout::hit_test_key_root(self.last_root.as_ref(), x, y);
+                let pressed = self.state.press.take();
+                let clicked = match (pressed, up_hit) {
+                    (Some(p), Some(u)) if p == u => Some(p),
+                    _ => None,
+                };
+                if let Some(k) = clicked {
+                    self.state.clicked = Some(k.clone());
+                    if let Some(handler) = self.on_click.as_mut() {
+                        handler(&k);
+                    }
+                }
                 true
             }
             Event::Leave => {
@@ -191,6 +216,7 @@ impl App {
                 }
                 None => false,
             },
+            Event::Repaint => true,
             Event::Close => true,
         }
     }
@@ -199,6 +225,22 @@ impl App {
     /// 或别的容器，视图函数读同一份即可。
     pub fn on_key(&mut self, handler: impl FnMut(Key) + 'static) {
         self.on_key = Some(Box::new(handler));
+    }
+
+    /// 装点击处理器：一次完整的「按下 → 抬起」在同一个控件上，就回调一次。
+    ///
+    /// 回调里可以直接改你自己的状态（比如 `Rc<RefCell<usize>>` 里的选中项），
+    /// 视图函数读到新值，下一帧就变。同一个控件连点多次也会收到多次回调。
+    pub fn on_click(&mut self, handler: impl FnMut(&str) + 'static) {
+        self.on_click = Some(Box::new(handler));
+    }
+
+    /// 取走这次点击命中的控件 key（轮询风格，配合宿主自己的循环用）。
+    ///
+    /// 装了 [`App::on_click`] 也照样能取：回调负责干活，这个负责让宿主知道
+    /// "刚点的是谁"。取一次就清空，同一次点击不会被派发两遍。
+    pub fn take_click(&mut self) -> Option<String> {
+        self.state.clicked.take()
     }
 
     /// 重建 + 布局 + 绘制，返回这一帧的画布。
@@ -216,6 +258,7 @@ impl App {
             scale,
             last_root,
             on_key: _,
+            on_click: _,
         } = self;
 
         let (w, h) = (state.width.max(1.0), state.height.max(1.0));

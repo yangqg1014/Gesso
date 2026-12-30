@@ -93,6 +93,9 @@ fn row_cells(i: usize, accent: Color, accent2: Color) -> Vec<Cell> {
 
 /// 输入框里的文本。框架不持有文本状态，这里用最简单的进程内共享变量演示。
 static QUERY: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+/// 点击计数 + 最后一次点击的 key：用来肉眼验证「连点同一个控件也算一次」
+static CLICKS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static LAST_CLICK: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
 
 fn query() -> String {
     QUERY.lock().map(|s| s.clone()).unwrap_or_default()
@@ -229,18 +232,29 @@ fn view(ui: &Ui, st: &State) -> Element {
         ))
         .child(ui.icon_button("filter", &icons::FILTER, Variant::Ghost, 34.0));
 
+    let click_hud = format!(
+        "点击 {} 次 · 最后 {}",
+        CLICKS.load(std::sync::atomic::Ordering::Relaxed),
+        LAST_CLICK
+            .lock()
+            .ok()
+            .and_then(|k| k.clone())
+            .unwrap_or_else(|| "—".into())
+    );
     let status = match selected {
         Some(i) => format!(
-            "第 {} 行被选中 · 帧 {} · 悬浮 {}",
+            "第 {} 行被选中 · 帧 {} · 悬浮 {} · {}",
             i + 1,
             st.frames,
-            st.hover.clone().unwrap_or_else(|| "—".into())
+            st.hover.clone().unwrap_or_else(|| "—".into()),
+            click_hud
         ),
         None => format!(
-            "帧 {} · 悬浮 {} · 滚轮 {:.0}px · 可见行 {}-{}",
+            "帧 {} · 悬浮 {} · 滚轮 {:.0}px · {} · 可见行 {}-{}",
             st.frames,
             st.hover.clone().unwrap_or_else(|| "—".into()),
             st.wheel,
+            click_hud,
             start + 1,
             (start + visible).min(TOTAL)
         ),
@@ -343,13 +357,21 @@ fn main() {
     let theme = if dark { Theme::dark() } else { Theme::light() };
     let fonts = Fonts::load_system();
     let mut app = App::new(w, h, scale, theme, fonts, view);
+    // 点击回调：计数 + 记下最后点的 key，HUD 里显示，用来验证「点一次算一次」
+    app.on_click(|key| {
+        CLICKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if let Ok(mut last) = LAST_CLICK.lock() {
+            *last = Some(key.to_string());
+        }
+    });
     app.on_key(|k| {
         let mut q = match QUERY.lock() {
             Ok(q) => q,
             Err(_) => return,
         };
         match k {
-            Key::Char(c) if c.is_ascii_alphanumeric() || c == ' ' || c == '-' => q.push(c),
+            // 非控制字符都收：中文/emoji 也能进（WM_CHAR 已经做过解码）
+            Key::Char(c) if !c.is_control() => q.push(c),
             Key::Backspace => {
                 q.pop();
             }

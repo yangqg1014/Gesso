@@ -1,15 +1,21 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 // SPDX-FileCopyrightText: 2026 The Gesso Authors
-//! Win32 后端：`LoadLibraryA("user32.dll")` + 预置类 `STATIC` + `StretchDIBits`。
+//! Win32 后端：`LoadLibraryA("user32.dll")` + 预置类 `STATIC` + 子类化窗口过程。
 //!
 //! 用系统预置的窗口类，省掉 `WNDCLASSW` 注册；每帧把画布直接 `StretchDIBits`
-//! 到窗口 DC，再 `ValidateRect` 清掉脏区，不需要自己写 `WndProc`。
+//! 到窗口 DC。系统预置类的原始过程对非客户区一律返回「穿透」，会让标题栏拖不动、
+//! 边框拉不动、首次点击被吃掉，所以创建后用 `SetWindowLongPtrW(GWLP_WNDPROC)`
+//! 挂一个自己的过程：非客户区消息（`0x0081–0x0088` / `0x00A0–0x00A9`，含
+//! `WM_NCHITTEST`）和其余未识别消息都交回 `DefWindowProcW` 按窗口样式处理，
+//! 客户区消息再从消息队列里翻译成 [`Event`]。
+//!
 //! 导出符号仍然在运行时用 `GetProcAddress` 取，不静态链接 `user32` / `gdi32`
 //! （`LoadLibraryA` / `GetProcAddress` 本身来自 `kernel32`，由 `std` 保证可用）。
 
 #![allow(non_snake_case)]
 
 use std::ffi::c_void;
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 
 use super::Backend;
 use crate::app::Event;
@@ -41,6 +47,84 @@ fn lib_sym(module: *mut c_void, name: &str) -> *mut c_void {
 type Hwnd = *mut c_void;
 type Hdc = *mut c_void;
 type HInstance = *mut c_void;
+
+/// `GWLP_WNDPROC`：`SetWindowLongPtrW` 的索引，用来替换窗口过程
+const GWLP_WNDPROC: i32 = -4;
+/// `MA_ACTIVATE`：`WM_MOUSEACTIVATE` 的返回值，点了就激活窗口
+const MA_ACTIVATE: isize = 3;
+
+/// 子类化窗口过程要用的几个函数指针，进程级保存（框架只开一个窗口）
+static ORIG_PROC: AtomicIsize = AtomicIsize::new(0);
+static CALL_PROC: AtomicIsize = AtomicIsize::new(0);
+static DEF_PROC: AtomicIsize = AtomicIsize::new(0);
+static VALIDATE_RECT: AtomicIsize = AtomicIsize::new(0);
+/// 窗口过程告诉主循环：系统要重画 / 用户点了关闭
+static PAINT_PENDING: AtomicBool = AtomicBool::new(false);
+static CLOSE_PENDING: AtomicBool = AtomicBool::new(false);
+
+fn load_fn<T>(slot: &AtomicIsize) -> Option<T> {
+    let p = slot.load(Ordering::Relaxed);
+    if p == 0 {
+        return None;
+    }
+    Some(unsafe { std::mem::transmute_copy::<isize, T>(&p) })
+}
+
+/// 子类化后的窗口过程。
+///
+/// 只做三件事：非客户区消息交回 `DefWindowProcW`（标题栏能拖、边框能拉、
+/// 点击不穿透）、把 `WM_PAINT` / `WM_CLOSE` 记成标志位留给主循环、剩下原样
+/// 转发给原来的过程。真正的界面绘制发生在 [`Win32::present`]。
+unsafe extern "system" fn wnd_proc(hwnd: Hwnd, msg: u32, wp: usize, lp: isize) -> isize {
+    match msg {
+        // WM_PAINT：先确认脏区，再让主循环补一帧（不确认就会不停重投，pump 不返回）
+        0x000F => {
+            if let Some(validate) =
+                load_fn::<unsafe extern "system" fn(Hwnd, *const c_void) -> i32>(&VALIDATE_RECT)
+            {
+                validate(hwnd, std::ptr::null());
+            }
+            PAINT_PENDING.store(true, Ordering::Relaxed);
+            0
+        }
+        // WM_ERASEBKGND：背景由画布自己铺，交给系统只会闪
+        0x0014 => 1,
+        // WM_MOUSEACTIVATE：不激活就直接点，首击被"激活"吃掉
+        0x0021 => MA_ACTIVATE,
+        // WM_CLOSE：不立刻销毁，交给主循环决定（否则窗口先没了还能继续画）
+        0x0010 => {
+            CLOSE_PENDING.store(true, Ordering::Relaxed);
+            0
+        }
+        // 非客户区（WM_NCCREATE…WM_NCACTIVATE、WM_NCMOUSE…WM_NCXBUTTON）：
+        // 必须问系统，它才知道哪儿是标题栏、哪儿是边框
+        0x0081..=0x0088 | 0x00A0..=0x00A9 => {
+            if let Some(def) =
+                load_fn::<unsafe extern "system" fn(Hwnd, u32, usize, isize) -> isize>(&DEF_PROC)
+            {
+                def(hwnd, msg, wp, lp)
+            } else {
+                0
+            }
+        }
+        _ => {
+            if let (Some(call), Some(orig)) = (
+                load_fn::<unsafe extern "system" fn(
+                    *mut c_void,
+                    Hwnd,
+                    u32,
+                    usize,
+                    isize,
+                ) -> isize>(&CALL_PROC),
+                load_fn::<*mut c_void>(&ORIG_PROC),
+            ) {
+                call(orig, hwnd, msg, wp, lp)
+            } else {
+                0
+            }
+        }
+    }
+}
 
 macro_rules! sym {
     ($lib:expr, $name:literal, $ty:ty) => {{
@@ -77,6 +161,14 @@ struct User32 {
     ValidateRect: unsafe extern "system" fn(Hwnd, *const c_void) -> i32,
     SetProcessDPIAware: unsafe extern "system" fn() -> i32,
     DestroyWindow: unsafe extern "system" fn(Hwnd) -> i32,
+    DispatchMessageW: unsafe extern "system" fn(*const u8) -> isize,
+    DefWindowProcW: unsafe extern "system" fn(Hwnd, u32, usize, isize) -> isize,
+    CallWindowProcW:
+        unsafe extern "system" fn(*mut c_void, Hwnd, u32, usize, isize) -> isize,
+    /// 32 位系统上叫 `SetWindowLongW`，两边取到哪个就用哪个
+    SetWindowLongPtrW: Option<unsafe extern "system" fn(Hwnd, i32, *mut c_void) -> *mut c_void>,
+    SetCapture: unsafe extern "system" fn(Hwnd) -> Hwnd,
+    ReleaseCapture: unsafe extern "system" fn() -> i32,
 }
 
 struct Gdi32 {
@@ -143,6 +235,31 @@ impl Win32 {
                 ValidateRect: sym!(user, "ValidateRect", unsafe extern "system" fn(Hwnd, *const c_void) -> i32),
                 SetProcessDPIAware: sym!(user, "SetProcessDPIAware", unsafe extern "system" fn() -> i32),
                 DestroyWindow: sym!(user, "DestroyWindow", unsafe extern "system" fn(Hwnd) -> i32),
+                DispatchMessageW: sym!(user, "DispatchMessageW", unsafe extern "system" fn(
+                    *const u8
+                ) -> isize),
+                DefWindowProcW: sym!(user, "DefWindowProcW", unsafe extern "system" fn(
+                    Hwnd, u32, usize, isize
+                ) -> isize),
+                CallWindowProcW: sym!(user, "CallWindowProcW", unsafe extern "system" fn(
+                    *mut c_void, Hwnd, u32, usize, isize
+                ) -> isize),
+                // 64 位用 SetWindowLongPtrW，32 位只有 SetWindowLongW；取不到就算了，
+                // 没子类化只是回到旧行为，不至于开不了窗
+                SetWindowLongPtrW: {
+                    let p = lib_sym(user, "SetWindowLongPtrW");
+                    let p = if p.is_null() { lib_sym(user, "SetWindowLongW") } else { p };
+                    if p.is_null() {
+                        None
+                    } else {
+                        Some(std::mem::transmute::<
+                            *mut c_void,
+                            unsafe extern "system" fn(Hwnd, i32, *mut c_void) -> *mut c_void,
+                        >(p))
+                    }
+                },
+                SetCapture: sym!(user, "SetCapture", unsafe extern "system" fn(Hwnd) -> Hwnd),
+                ReleaseCapture: sym!(user, "ReleaseCapture", unsafe extern "system" fn() -> i32),
             };
             let g = Gdi32 {
                 StretchDIBits: sym!(gdi, "StretchDIBits", unsafe extern "system" fn(
@@ -154,6 +271,10 @@ impl Win32 {
             };
 
             (u.SetProcessDPIAware)();
+            // 窗口过程在进程级，先把要用的三个函数指针挂上
+            CALL_PROC.store(u.CallWindowProcW as usize as isize, Ordering::Relaxed);
+            DEF_PROC.store(u.DefWindowProcW as usize as isize, Ordering::Relaxed);
+            VALIDATE_RECT.store(u.ValidateRect as usize as isize, Ordering::Relaxed);
 
             let class = wide("STATIC");
             let name = wide(title);
@@ -176,6 +297,14 @@ impl Win32 {
             if hwnd.is_null() {
                 return None;
             }
+            // 子类化：系统预置类的原始过程把非客户区当透明，标题栏拖不动、边框
+            // 拉不动、首击被吃掉；换成自己的过程（见 wnd_proc）再显示窗口。
+            if let Some(set_long) = u.SetWindowLongPtrW {
+                let orig = set_long(hwnd, GWLP_WNDPROC, wnd_proc as *mut c_void);
+                ORIG_PROC.store(orig as isize, Ordering::Relaxed);
+            }
+            PAINT_PENDING.store(false, Ordering::Relaxed);
+            CLOSE_PENDING.store(false, Ordering::Relaxed);
             (u.ShowWindow)(hwnd, 5);
             (u.UpdateWindow)(hwnd);
 
@@ -248,8 +377,8 @@ impl Backend for Win32 {
         }
         unsafe {
             let mut msg = [0u8; 96];
-            // PM_REMOVE = 1
-            while (self.u.PeekMessageW)(msg.as_mut_ptr(), std::ptr::null_mut(), 0, 0, 1) != 0 {
+            // PM_REMOVE = 1；`PeekMessageW` 出错时返回 -1，所以判断 `> 0`
+            while (self.u.PeekMessageW)(msg.as_mut_ptr(), std::ptr::null_mut(), 0, 0, 1) > 0 {
                 let kind = u32_at(&msg, 8);
                 let wparam = u64_at(&msg, 16);
                 let lparam = u64_at(&msg, 24);
@@ -260,10 +389,13 @@ impl Backend for Win32 {
                     }
                     0x0201 => {
                         let (x, y) = lparam_xy(lparam);
+                        // 抓住鼠标：按住拖到窗口外也不丢 Up（拖选、拖滑块要用）
+                        (self.u.SetCapture)(self.hwnd);
                         out.push(Event::Down(x, y));
                     }
                     0x0202 => {
                         let (x, y) = lparam_xy(lparam);
+                        (self.u.ReleaseCapture)();
                         out.push(Event::Up(x, y));
                     }
                     0x020A => {
@@ -294,9 +426,22 @@ impl Backend for Win32 {
                         out.push(Event::Resize(self.w as f32, self.h as f32));
                     }
                     0x0010 => out.push(Event::Close),
-                    // WM_PAINT / WM_ERASEBKGND 由 present 负责，直接吃掉
+                    // WM_PAINT / WM_ERASEBKGND / 非客户区消息由窗口过程自己处理，
+                    // 这里已经翻译成事件了，不再重复推
                     _ => {}
                 }
+                // 除了 WM_CLOSE，其余消息都继续往下发：不派发的话窗口过程永远
+                // 收不到 WM_PAINT（窗口不会真正激活、键盘焦点也拿不到）
+                if kind != 0x0010 {
+                    (self.u.DispatchMessageW)(msg.as_ptr());
+                }
+            }
+            // 窗口过程攒下的两个标志位：要重画 / 用户点了关闭
+            if PAINT_PENDING.swap(false, Ordering::Relaxed) {
+                out.push(Event::Repaint);
+            }
+            if CLOSE_PENDING.swap(false, Ordering::Relaxed) {
+                out.push(Event::Close);
             }
         }
         out

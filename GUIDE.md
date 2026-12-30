@@ -874,6 +874,36 @@ let selected = st.focus.as_deref()
 // 点击时 App 会把 press 写进 focus，所以"点了哪一行"就是 focus 里的 key
 ```
 
+`focus` 只是"最后一次点到的控件"，适合「选中项」这种幂等的状态；它分不出
+「同一个控件被连点两次」。要真正处理动作，用点击回调：
+
+```rust
+// 方式一：挂回调，一次「按下 + 抬起」在同一个控件上就回调一次
+app.on_click(|key| {
+    match key {
+        "btn-new" => open_new_task(),
+        "nav.3" => switch_page(3),
+        k if k.starts_with("row.") => select_row(k),
+        _ => {}
+    }
+});
+
+// 方式二：自己轮询，一次点击只会被取走一次
+while running {
+    for ev in backend.pump() { app.dispatch(ev); }
+    while let Some(key) = app.take_click() {
+        // 连点同一个控件会来 N 次
+    }
+    // ...
+}
+```
+
+要点：
+
+- 抬起点必须还落在按下的那个控件上，才算一次点击（拖到别处松手 = 取消）。
+- `State.clicked` 是这一轮还没被取走的点击，`press` 只在按住期间有效（用于"按下高亮"）。
+- 两个后端都会把 `Down` 和 `Up` 放在同一轮 `pump()` 里返回，所以**不要**在宿主循环里靠 `press` 判断点击。
+
 **Tab / Segmented 切换**
 
 ```rust
@@ -919,7 +949,7 @@ fn view(ui: &Ui, st: &State) -> Element {
 
 要点：
 
-- `Key::Char` 只给可打印 ASCII（`0x20..0x7F`）。**中文/日文等需要 IME，框架不做**。要中文输入，就在宿主层（`platform::open` 之后、自己的事件循环里）接平台的输入法上下文：X11 走 `XOpenIM`/`XFilterEvent`/`Xutf8LookupString`，Win32 收 `WM_IME_CHAR`，拿到字符串后塞进自己的状态。
+- `Key::Char` 给可打印的 BMP 字符（`0x20..0xFFFF`），**中文也能进**——Win32 后端已在真机上用中文输入验证过（`WM_CHAR` 拿到汉字直接变 `Key::Char`）。不在范围内的是：IME 的**合成串**（拼音还没上屏那一段）、以及 emoji 这类非 BMP 字符（走 UTF-16 代理对）。要这两样，就在宿主层接平台输入法：X11 走 `XOpenIM`/`XFilterEvent`/`Xutf8LookupString`，Win32 收 `WM_IME_*` 并自己拼代理对。
 - `Enter` / `Tab` / 方向键都已映射，可以直接做"回车提交""Tab 跳下一项""上下键换行"。
 - X11 用 `XLookupString` 取字符（受键盘布局影响，会应用 Shift/CapsLock），Win32 用 `TranslateMessage` 生成 `WM_CHAR`。
 - 松键、组合键（Ctrl+C）目前不送：`Event::Key` 只有按下。"Ctrl 组合键"可以在宿主层自己判定（X11 读 `state & 4`，Win32 读 `GetKeyState`）。
@@ -1080,21 +1110,25 @@ if let Some(mut backend) = gesso::platform::open(1180, 780, "标题") {
 | 后端 | 实现方式 | 依赖 | 状态 |
 | --- | --- | --- | --- |
 | `x11` | `dlopen("libX11.so.6")` → `XCreateSimpleWindow` + `XPutImage` | 运行时有 libX11 即可，编译期不链接 | Linux 实测：开窗 / 悬浮 / 点击 / 滚轮 |
-| `win32` | `LoadLibraryA("user32.dll" / "gdi32.dll")` + `GetProcAddress` → 预置类 `STATIC` + `StretchDIBits` | 系统自带（`kernel32` 由 `std` 链接） | Windows 实测：开窗 / 悬浮 / 点击 / 滚轮 / 改尺寸重排 / 关窗退出码 0 |
+| `win32` | `LoadLibraryA("user32.dll" / "gdi32.dll")` + `GetProcAddress` → 预置类 `STATIC` + 子类化调用 `DefWindowProcW` + `StretchDIBits` | 系统自带（`kernel32` 由 `std` 链接） | Windows 实测：开窗 / 点击（同控件连点计数正确）/ 拖标题栏 / 拉边框改尺寸 / 中文键盘输入 / 最小化还原不白屏 |
 
 两个模块都按 `#[cfg]` 分平台编译（`#[cfg(target_os = "linux")]` / `#[cfg(target_os = "windows")]`），**不要**同时编进来：X11 的 `c_ulong` 在 Windows（LLP64）上是 32 位，与 Linux（LP64）的 64 位 `Atom` 不等价，混编必炸。
 
 Win32 侧不 `dlopen`：`user32` / `gdi32` 用 `LoadLibraryA` 拿模块句柄，再 `GetProcAddress` 取函数指针，仍然是运行时解析、不写 `#[link]`。找不到库返回 `None`，调用方可以退回离屏出图。像素格式转换（RGBA → BGRA）后端已处理。
 
-**Win32 的两个坑**（都是"没有自己的 `WndProc`"带来的）：
+**Win32 必须子类化窗口过程**（0.1.5 起）。用系统预置的 `STATIC` 类省掉了 `WNDCLASSW` 注册，但它的原始过程对非客户区一律返回 `HTTRANSPARENT`，于是：标题栏拖不动、边框拉不动、第一次点击被"激活"吃掉（点一下只激活窗口，第二下才进客户区）。做法是用 `SetWindowLongPtrW(GWLP_WNDPROC)` 挂自己的过程，只做三件事：
 
-- `WM_SIZE` 收不到。它是 `SetWindowPos` **同步 SendMessage** 给窗口过程的，不进消息队列；用系统预置 `STATIC` 类就没有自己的过程去接。所以 `pump()` 每轮自己量一次 `GetClientRect`，变了才补 `Event::Resize`。
-- 开窗时也要立刻量一次。`CreateWindowExW` 期间的 `WM_SIZE` 同样是同步的，客户区又总比外框小（本例 1180×780 外框 → 1164×741 客户区），不补这一步首帧右下会被裁掉。
-- 反过来，`platform::run` 在首帧前会把 `app` 的尺寸对齐到 `backend.size()`，宿主换自定义后端也自动受益。
+- 非客户区消息（`0x0081–0x0088`、`0x00A0–0x00A9`，含 `WM_NCHITTEST` / `WM_NCLBUTTONDOWN`）交给 `DefWindowProcW`，由它按窗口样式算出 `HTCAPTION` / `HTBOTTOMRIGHT`，拖拽和缩放流程才进得去；
+- `WM_PAINT` 先 `ValidateRect` 再置标志位，主循环下一轮补一次 `Event::Repaint`（不确认脏区就会不停重投，`pump()` 永不返回、界面卡死；被遮挡后露出、最小化还原也不白屏）；
+- `WM_CLOSE` 只置标志位、不立刻销毁窗口，其余消息原样 `CallWindowProcW` 转发给原来的过程。
+
+配套还有三条：`WM_MOUSEACTIVATE` 返回 `MA_ACTIVATE`（首击即可用）、按住时 `SetCapture` / 松开 `ReleaseCapture`（拖到窗口外不丢 `Up`）、未识别消息必须 `DispatchMessageW`（不派发窗口过程就收不到 `WM_PAINT`，键盘焦点也拿不到）。
+
+**Win32 的 `WM_SIZE` 仍然靠轮询**：它是 `SetWindowPos` **同步 SendMessage** 给窗口过程的，不进消息队列，所以 `pump()` 每轮自己量一次 `GetClientRect`，变了才补 `Event::Resize`；`CreateWindowExW` 期间也一样（客户区总比外框小，1180×780 外框 → 1164×741 客户区，不补这一步首帧右下会被裁掉）。反过来，`platform::run` 在首帧前会把 `app` 的尺寸对齐到 `backend.size()`，宿主换自定义后端也自动受益。
 
 **标题编码**：X11 除了老的 `XStoreName`（Latin-1），还会设 `_NET_WM_NAME` + `UTF8_STRING`，所以 `"Gesso · 任务队列"` 这种中文/项目符号标题不会显示成 `Gesso Â· â...`。
 
-**键盘**：两个后端都把按键翻成 `Event::Key`——X11 用 `XLookupString`（走键盘布局与 Shift/CapsLock），Win32 在 `WM_KEYDOWN` 时先 `TranslateMessage` 再收 `WM_CHAR`。只到"可打印 ASCII + 编辑/导航键"，IME 合成串不在范围内（见 11.4）。
+**键盘**：两个后端都把按键翻成 `Event::Key`——X11 用 `XLookupString`（走键盘布局与 Shift/CapsLock），Win32 在 `WM_KEYDOWN` 时先 `TranslateMessage` 再收 `WM_CHAR`。可打印字符（含中文，只要有输入法把字符送进 `WM_CHAR`）走 `Key::Char`，编辑/导航键走专用变体；IME 的合成串（还没上屏的拼音）不在范围内（见 11.4）。
 
 ### 12.2 `Backend` trait（接自己的窗口）
 
@@ -1444,10 +1478,11 @@ ai::bubble / thinking / error_row / empty_state / caret / ai_action / ai_suggest
 ### `app` / `platform`
 
 ```
-App::new(w, h, scale, Theme, Fonts, view) / size / canvas / dispatch(Event) / render / sync_hit / on_key(handler)
-Event::{Pointer, Down, Up, Leave, Wheel, Key(Key), Resize, Close}
+App::new(w, h, scale, Theme, Fonts, view) / size / canvas / dispatch(Event) / render / sync_hit
+    / on_key(handler) / on_click(handler) / take_click() -> Option<String>
+Event::{Pointer, Down, Up, Leave, Wheel, Key(Key), Resize, Repaint, Close}
 Key::{Char(char), Backspace, Enter, Tab, Escape, Delete, Left, Right, Up, Down, Home, End, PageUp, PageDown}
-State { pointer, hover, press, focus, wheel, frames, width, height } + hovered/focused
+State { pointer, hover, press, clicked, focus, wheel, frames, width, height } + hovered/focused
 platform::open(w, h, title) -> Option<Box<dyn Backend>>
 platform::run(&mut App, title) -> io::Result<()>
 trait Backend { size, pump, present, name }

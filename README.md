@@ -72,7 +72,7 @@ cargo run --release --example bench       # 光栅/布局微基准（文档里�
 | 字形栅格化 | 自写 TrueType 解析（`glyf`/`loca`/`cmap` 4+12/`hmtx`、复合字形递归）＋ 4 子扫描线覆盖率 |
 | PNG 编码 | 自写 deflate（固定 Huffman + LZ77 32K 窗口）＋ adler32/CRC32 ＋ 逐行自适应滤波 |
 | PNG 解码 / 位图 | 自写 inflate（stored / fixed / dynamic Huffman）＋ 5 种行滤波反解 ＋ `Canvas::draw_image(_smooth)` 双采样 |
-| 键盘 | X11 `XLookupString` / Win32 `TranslateMessage`+`WM_CHAR` → `Event::Key`（ASCII + 编辑导航键） |
+| 键盘 / 鼠标 | X11 `XLookupString` / Win32 `TranslateMessage`+`WM_CHAR` → `Event::Key`（含中文，编辑导航键齐全）；点击走 `on_click` / `take_click` 一次点位一次 |
 | 布局 | Row / Column / Stack，flex grow、gap、padding、align/justify/self_align、绝对定位、文本换行测量 |
 | 字体 | 直接读系统 TTF/TTC，中英混排自动回退（Latin 用 Lato，CJK 用 DroidSansFallback） |
 
@@ -156,7 +156,7 @@ src/
 ├── ai.rs        AI 控件：对话面板 / 思考中 / 流式光标 + OpenAiCompat（curl）与 Transport
 ├── app.rs       运行时：State + Event + Key + 每帧重建（含两遍收敛的 hover）
 ├── platform/    窗口后端：x11.rs（dlopen libX11，UTF-8 标题 + XLookupString）、
-│                win32.rs（LoadLibraryA user32/gdi32，TranslateMessage/WM_CHAR）
+│                win32.rs（LoadLibraryA user32/gdi32，子类化 WndProc，TranslateMessage/WM_CHAR）
 └── widgets.rs   Ui：30+ 控件的构造函数
 ```
 
@@ -303,9 +303,11 @@ fn main() {
 
 `App` 提供的东西：
 
-- `State { pointer, hover, press, focus, wheel, frames, width, height }` —— 视图只读，运行时维护；
-- `Event { Pointer / Down / Up / Left / Wheel / Resize / Close }`；
+- `State { pointer, hover, press, clicked, focus, wheel, frames, width, height }` —— 视图只读，运行时维护；
+- `Event { Pointer / Down / Up / Leave / Wheel / Key / Resize / Repaint / Close }`；
 - `dispatch(event) -> bool`（要不要重绘）、`render() -> &Canvas`（重建 + 布局 + 绘制）；
+- `on_key(handler)` / `on_click(handler)` / `take_click()` —— 键盘与点击都交给宿主，框架不替你存状态；
+- **一次点击必定派发一次**：`Down` 和 `Up` 常常落在同一轮 `pump()` 里，所以点击结果存在 `State.clicked`、由 `take_click()` 取走（或直接交给 `on_click` 回调），同一个控件连点 N 次就是 N 次；
 - **两遍收敛**：画完立刻按新布局重算 hover，变了就再画一遍。所以同时来"滚轮 + 移动"时高亮也不会慢一帧；
 - 命中测试走 `layout::hit_test_key`，返回元素上最近的 `key`，按钮 / 行 / 导航项都直接可用。
 
@@ -314,14 +316,15 @@ fn main() {
 | 后端 | 做法 | 状态 |
 | --- | --- | --- |
 | `x11.rs` | `dlopen("libX11.so.6")` + `XCreateSimpleWindow` + `XPutImage` | Linux 实测：开窗、悬浮、点击选中、滚轮 |
-| `win32.rs` | `LoadLibraryA("user32.dll" / "gdi32.dll")` + 预置类 `STATIC` + `StretchDIBits` | Windows 实测：开窗、悬浮、点击选中、滚轮、拖拽改尺寸重排、关窗正常退出 |
+| `win32.rs` | `LoadLibraryA("user32.dll" / "gdi32.dll")` + 预置类 `STATIC` + 子类化 `DefWindowProcW` + `StretchDIBits` | Windows 真机实测（真实鼠标键盘）：开窗、点击（同控件连点计数正确）、拖标题栏、拉边框改尺寸重排、中文输入、最小化还原不白屏、关窗正常退出 |
 
 两个后端都是运行时取符号：X11 走 `dlopen`，Win32 走 `LoadLibraryA` + `GetProcAddress`（`kernel32` 由 `std` 保证已链接）。不写 `build.rs`、不加 `#[link]`，没有库就返回 `None`。像素格式是 RGBA → BGRA 转换，窗口尺寸变化时会重建 `XImage` / `DIB`。
 
-两处平台细节是踩出来的，值得记住：
+三处平台细节是踩出来的，值得记住：
 
 - **平台模块必须按 `#[cfg]` 隔开**。X11 的 `c_ulong` 在 Windows（LLP64）上是 32 位，跟 Linux（LP64）的 64 位 `Atom` 不等价，混编直接编译失败。
-- **`WM_SIZE` 收不到**。它是 `SetWindowPos` 同步发给窗口过程的，不是投递到消息队列；本后端用系统预置 `STATIC` 类、没有自己的 `WndProc`，所以 `pump()` 每轮自己量一次 `GetClientRect`，变了才补一个 `Event::Resize`。同理，`CreateWindowExW` 期间的 `WM_SIZE` 也拿不到，开窗后必须立刻量一次客户区，否则首帧会按外框尺寸画、右下一截被裁掉。
+- **Win32 必须子类化窗口过程**。预置 `STATIC` 类的原始过程对整个非客户区返回 `HTTRANSPARENT`：标题栏拖不动、边框拉不动、首击被"激活"吃掉。用 `SetWindowLongPtrW(GWLP_WNDPROC)` 挂自己的过程，把非客户区消息（`0x0081–0x0088`、`0x00A0–0x00A9`）和未识别消息交回 `DefWindowProcW`；`WM_PAINT` 先 `ValidateRect` 再请求重绘；`WM_CLOSE` 只置标志位。
+- **`WM_SIZE` 收不到**。它是 `SetWindowPos` 同步发给窗口过程的，不是投递到消息队列；所以 `pump()` 每轮自己量一次 `GetClientRect`，变了才补一个 `Event::Resize`。同理，`CreateWindowExW` 期间的 `WM_SIZE` 也拿不到，开窗后必须立刻量一次客户区，否则首帧会按外框尺寸画、右下一截被裁掉。
 
 ```bash
 cargo run --release --example window            # 开窗（X11 / Win32）
@@ -349,6 +352,10 @@ cargo run --release --example window -- --shot out.png --scale 2 --hover 600,240
 | `gesso-win32-resized.png` | 同一窗口拖到 904×601：弹性重排 + 列自动收起 |
 | `gesso-win32-click.png` | Win32 悬停 / 点击侧栏切换 / 滚轮 144px 之后的一帧 |
 | `gesso-win32-downstream.png` | **从 crates.io 装 0.1.4 的下游项目**在 Windows 开窗实拍（悬停 `nav.3` + 滚轮 48px） |
+| `gesso-win32-clicks.png` | 0.1.5 真实鼠标连点侧栏同一项两次：HUD「点击 2 次 · 最后 nav.2」 |
+| `gesso-win32-drag.png` | 0.1.5 真实鼠标拖标题栏：(80,60) → (200,120)，位移正好 +120/+60 |
+| `gesso-win32-cn-input.png` | 0.1.5 `SendInput` 的 `KEYEVENTF_UNICODE` 打「设计 2026」，中文进输入框 |
+| `gesso-win32-restore.png` | 0.1.5 最小化再还原：整窗重绘，没有白屏（`WM_PAINT` → `Event::Repaint`） |
 | `guide-basics.png` / `guide-table.png` | `GUIDE.md` / `GUIDE.en.md` 的示例页（`examples/guide.rs` 输出） |
 | `guide-scroll.png` | 滚动视口：视口 240 / offset 70，顶部露出半行（`examples/snippets.rs` 输出） |
 | `guide-image.png` | 位图：PNG 解码 → 最近邻 / 双线性 / 圆角裁剪（`examples/snippets.rs` 输出） |
@@ -364,6 +371,7 @@ cargo run --release --example window -- --shot out.png --scale 2 --hover 600,240
 当前版本（0.1.x）刻意只做"渲染内核"，所以：
 
 - [x] 运行时（`app::App` + `Event` + 两遍 hover 收敛）与窗口后端（X11、Win32 均已在真机实测：开窗 / 悬浮 / 点击 / 滚轮 / 改尺寸重排 / 关窗退出）
+- [x] 点击派发（`on_click` / `take_click`：一次按下抬起算一次，同控件连点不丢）与 Win32 窗口过程子类化（标题栏可拖、边框可拉、首击可用、遮挡还原不白屏）
 - [x] 表格虚拟滚动、固定表头、行 key 命中、选中行
 - [x] 树形控件（展开态由应用持有，行 key 用下标路径；虚拟视口 + 引导线）
 - [x] AI 控件 + 接入层（`AiState` 状态机、`OpenAiCompat` 走 curl、`Transport` 可换自己的 HTTP）
@@ -373,9 +381,9 @@ cargo run --release --example window -- --shot out.png --scale 2 --hover 600,240
 - [ ] 没有渐变描边、没有 SVG 解析、没有阴影贴图
 - [ ] 文本仅支持单语种回退，不处理复杂字形（连字、竖排、双向文本）
 - [ ] 背景模糊按矩形范围处理，圆角处会露方边（因此 `glass()` 默认不开模糊）
-- [x] 键盘：可打印 ASCII + `Enter/Tab/Esc/Delete/方向/Home/End/PageUp/PageDown`（`App::on_key`），文本状态留在你自己的程序里
+- [x] 键盘：可打印 BMP 字符（含中文）+ `Enter/Tab/Esc/Delete/方向/Home/End/PageUp/PageDown`（`App::on_key`），文本状态留在你自己的程序里
 - [x] 位图：PNG 解码（8 位、非隔行、灰度/RGB/灰度A/RGBA，5 种行滤波）+ `Canvas::draw_image` / `draw_image_smooth`
-- [ ] 没有 IME 合成（中文/日文输入要在宿主层接平台输入法上下文）
+- [ ] 没有 IME 合成（拼音上屏前的合成串、emoji 这类非 BMP 字符要在宿主层接平台输入法）
 - [ ] 位图不做圆角/描边/阴影（要自己 `push_clip`），调色板与 16 位 PNG 需先转码
 - [ ] 每帧全量重建（不做 diff），单个视口级别的界面够用，超大页面需要自己做缓存
 - [ ] 目标：winit/wgpu 后端、组件状态机、热重载预览

@@ -871,6 +871,39 @@ let selected = st.focus.as_deref()
 // on click App writes press into focus, so "which row was clicked" is in focus
 ```
 
+`focus` is only "the last widget clicked", which is fine for idempotent selection state, but
+it cannot tell that the *same* widget was clicked twice. To act on clicks, use a click handler:
+
+```rust
+// Option 1: a handler. One "down + up on the same widget" = one call.
+app.on_click(|key| {
+    match key {
+        "btn-new" => open_new_task(),
+        "nav.3" => switch_page(3),
+        k if k.starts_with("row.") => select_row(k),
+        _ => {}
+    }
+});
+
+// Option 2: poll. Each click is taken exactly once.
+while running {
+    for ev in backend.pump() { app.dispatch(ev); }
+    while let Some(key) = app.take_click() {
+        // clicking the same widget N times yields N takes
+    }
+    // ...
+}
+```
+
+Rules:
+
+- The release must land on the widget that received the press, otherwise it is not a click
+  (drag off and let go = cancelled).
+- `State.clicked` holds the click until it is taken; `press` exists only while the button is
+  held (that is what drives the pressed visual).
+- Both backends return `Down` and `Up` from the same `pump()`, so never detect clicks in your
+  host loop by watching `press`.
+
 **Tabs / segmented switching**
 
 ```rust
@@ -916,7 +949,7 @@ fn view(ui: &Ui, st: &State) -> Element {
 
 Notes:
 
-- `Key::Char` only carries printable ASCII (`0x20..0x7F`). **CJK and other IME input is out of scope** — wire the platform IME in your host loop instead: on X11 use `XOpenIM` / `XFilterEvent` / `Xutf8LookupString`, on Win32 handle `WM_IME_CHAR`, then push the composed string into your own state.
+- `Key::Char` carries any printable BMP character (`0x20..0xFFFF`), including CJK — verified by typing Chinese into the `window` example on Windows. Out of scope: IME *composition* strings (the pinyin before it is committed) and non-BMP characters such as emoji, which arrive as UTF-16 surrogate pairs; handle those in your host layer (X11: `XOpenIM` / `XFilterEvent` / `Xutf8LookupString`; Win32: `WM_IME_*` and surrogate pairing).
 - `Enter`, `Tab` and the arrow keys are mapped, so submit-on-enter, tab-to-next-field and arrow-key row navigation are one match away.
 - X11 uses `XLookupString` (layout- and modifier-aware, Shift/CapsLock applied); Win32 calls `TranslateMessage` so `WM_CHAR` arrives.
 - Key releases and chords (Ctrl+C) are not delivered — `Event::Key` is key-down only. Handle chords in the host layer (X11: `state & 4`; Win32: `GetKeyState`).
@@ -1059,17 +1092,21 @@ if let Some(mut backend) = gesso::platform::open(1180, 780, "Title") {
 | Backend | How | Dependency | Status |
 | --- | --- | --- | --- |
 | `x11` | `dlopen("libX11.so.6")` → `XCreateSimpleWindow` + `XPutImage` | libX11 at runtime only; nothing linked at build time | verified on Linux: window, hover, click, wheel |
-| `win32` | `LoadLibraryA("user32.dll" / "gdi32.dll")` + `GetProcAddress` → predefined `STATIC` class + `StretchDIBits` | ships with Windows (`kernel32` is linked by `std`) | verified on Windows: window, hover, click, wheel, live resize, clean exit |
+| `win32` | `LoadLibraryA("user32.dll" / "gdi32.dll")` + `GetProcAddress` → predefined `STATIC` class, subclassed over `DefWindowProcW` + `StretchDIBits` | ships with Windows (`kernel32` is linked by `std`) | verified on Windows with a real mouse/keyboard: window, clicks (repeat clicks on one widget all counted), title-bar drag, border resize, CJK keyboard input, minimize/restore without a blank frame |
 
 Both modules are compiled per target (`#[cfg(target_os = "linux")]` / `#[cfg(target_os = "windows")]`) — keep them apart. On Windows (LLP64) `c_ulong` is 32-bit, so X11's 64-bit `Atom` on Linux (LP64) is not the same type; compiling both breaks the build.
 
 Win32 does not use `dlopen`: `user32` / `gdi32` are opened with `LoadLibraryA`, symbols fetched with `GetProcAddress`. Still runtime-resolved, still no `#[link]`. If a library is missing the backend returns `None` and you can fall back to offscreen rendering. Pixel conversion (RGBA → BGRA) is handled inside the backends.
 
-**Two Win32 traps**, both caused by using the predefined `STATIC` class (no `WndProc` of our own):
+**Win32 must subclass the window procedure** (since 0.1.5). Reusing the predefined `STATIC` class saves registering a `WNDCLASSW`, but its original procedure answers `HTTRANSPARENT` for the whole non-client area, which means: the title bar cannot be dragged, the borders cannot be resized, and the first click is eaten by activation (click once to focus, twice to reach the client area). Fix: install our own procedure with `SetWindowLongPtrW(GWLP_WNDPROC)` that only does three things:
 
-- `WM_SIZE` never arrives. `SetWindowPos` sends it *synchronously* to the window procedure; it is not queued, and the predefined class swallows it. `pump()` therefore re-reads `GetClientRect` every round and only then emits `Event::Resize`.
-- The same applies at creation time. A 1180×780 outer window has a 1164×741 client area, so the backend measures the client rect right after `CreateWindowExW`; without that the first frame is laid out too large and clipped bottom-right.
-- `platform::run` also syncs `app`'s size to `backend.size()` before the first frame, which benefits custom backends too.
+- Non-client messages (`0x0081–0x0088`, `0x00A0–0x00A9`, including `WM_NCHITTEST` / `WM_NCLBUTTONDOWN`) go to `DefWindowProcW`, which computes `HTCAPTION` / `HTBOTTOMRIGHT` from the window style — that is what lets the system's drag and resize loops start;
+- `WM_PAINT` validates the rect, then raises a flag so the loop emits one `Event::Repaint` next round (without validating, the dirty region is re-posted forever, `pump()` never returns and the UI freezes; and without the repaint, uncovering or restoring after minimize leaves a blank frame);
+- `WM_CLOSE` only raises a flag instead of destroying the window; everything else is forwarded to the original procedure via `CallWindowProcW`.
+
+Three companions: `WM_MOUSEACTIVATE` returns `MA_ACTIVATE` (usable on the first click), `SetCapture` on press / `ReleaseCapture` on release (no lost `Up` when dragging outside), and unhandled messages must still be passed to `DispatchMessageW` (otherwise the window procedure never sees `WM_PAINT`, and the window never really activates or takes keyboard focus).
+
+**`WM_SIZE` is still polled**: `SetWindowPos` sends it *synchronously* to the window procedure instead of queueing it, so `pump()` re-reads `GetClientRect` every round and emits `Event::Resize` only when it changed — and the same holds during `CreateWindowExW`, where a 1180×780 outer window has a 1164×741 client area (skip it and the first frame is clipped bottom-right). `platform::run` also syncs `app`'s size to `backend.size()` before the first frame, which benefits custom backends too.
 
 ### 12.2 The `Backend` trait (bring your own window)
 
@@ -1418,10 +1455,11 @@ ai::bubble / thinking / error_row / empty_state / caret / ai_action / ai_suggest
 ### `app` / `platform`
 
 ```
-App::new(w, h, scale, Theme, Fonts, view) / size / canvas / dispatch(Event) / render / sync_hit / on_key(handler)
-Event::{Pointer, Down, Up, Leave, Wheel, Key(Key), Resize, Close}
+App::new(w, h, scale, Theme, Fonts, view) / size / canvas / dispatch(Event) / render / sync_hit
+    / on_key(handler) / on_click(handler) / take_click() -> Option<String>
+Event::{Pointer, Down, Up, Leave, Wheel, Key(Key), Resize, Repaint, Close}
 Key::{Char(char), Backspace, Enter, Tab, Escape, Delete, Left, Right, Up, Down, Home, End, PageUp, PageDown}
-State { pointer, hover, press, focus, wheel, frames, width, height } + hovered/focused
+State { pointer, hover, press, clicked, focus, wheel, frames, width, height } + hovered/focused
 platform::open(w, h, title) -> Option<Box<dyn Backend>>
 platform::run(&mut App, title) -> io::Result<()>
 trait Backend { size, pump, present, name }
